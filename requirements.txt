@@ -1,0 +1,9 @@
+craftground
+stable-baselines3[extra]
+numpy
+tensorboard
+gymnasium
+nbtlib
+matplotlib
+notebook
+ipykernel
