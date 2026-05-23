@@ -38,7 +38,7 @@ class ItemStack:
     def to_command(self, slot: int) -> str:
         nbt_part = self.nbt if self.nbt else ""
         return (
-            f"/item replace entity @p container.{slot} "
+            f"item replace entity @p container.{slot} "
             f"with {self.item_id}{nbt_part} {self.count}"
         )
 
