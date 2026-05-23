@@ -1,10 +1,9 @@
 .local/
+.venv/
+.vscode/
 
-# Dane - pobierane przez Dataset_source.ipynb
 data/
 *.csv
-.venv/
-
 .cache/
 __pycache__/
 
