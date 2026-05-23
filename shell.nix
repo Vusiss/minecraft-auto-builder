@@ -53,35 +53,52 @@ pkgs.mkShell {
     pkgs.xorg.libXext
     pkgs.zlib
     pkgs.flite
-    pkgs.stdenv.cc.cc.lib   # libstdc++ — wymagane przez PyTorch
+    pkgs.stdenv.cc.cc.lib   # libstdc++ — required by PyTorch
   ];
 
   shellHook = ''
     export VENV_DIR=".venv"
 
-    # NixOS: sterowniki NVIDIA są w /run/opengl-driver
+    # NixOS: NVIDIA drivers live in /run/opengl-driver
     export LD_LIBRARY_PATH="/run/opengl-driver/lib:/run/opengl-driver-32/lib:$LD_LIBRARY_PATH"
+
+    # FIX: black window / crash in libEGL_nvidia.so.0 (Blackwell + XWayland)
+    # libEGL_nvidia.so.0 crashes (SIGSEGV) during EGL initialisation by Java/LWJGL.
+    # Force Mesa EGL — more stable on X11/XWayland, avoids the NVIDIA EGL crash.
+    export __EGL_VENDOR_LIBRARY_FILENAMES="${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json"
+    # If Mesa EGL also shows a black window, uncomment the line below (forces software rendering):
+    # export LIBGL_ALWAYS_SOFTWARE=1
+
+    # Check whether the venv exists and uses the correct Python from Nix
+    EXPECTED_PYTHON=$(which python)
+    if [ -d "$VENV_DIR" ]; then
+      VENV_PYTHON=$(readlink -f "$VENV_DIR/bin/python" 2>/dev/null || echo "")
+      if [ "$VENV_PYTHON" != "$EXPECTED_PYTHON" ]; then
+        echo ">>> Venv uses wrong Python — removing and recreating..."
+        rm -rf "$VENV_DIR"
+      fi
+    fi
 
     if [ ! -d "$VENV_DIR" ]; then
       echo ">>> Creating virtualenv..."
-      python -m virtualenv $VENV_DIR
+      python -m venv "$VENV_DIR"
     fi
 
     source $VENV_DIR/bin/activate
 
     pip install --upgrade pip -q
 
-    # PyTorch nightly z CUDA 12.8 — wymagane dla RTX 5070 Ti (Blackwell, sm_120)
-    # cu124 nie obsługuje sm_120, nightly cu128 tak
+    # PyTorch nightly with CUDA 12.8 — required for RTX 5070 Ti (Blackwell, sm_120)
+    # cu124 does not support sm_120; nightly cu128 does
     if ! python -c "import torch; import sys; sys.exit(0 if torch.cuda.get_device_capability()[0] >= 12 and '+cu128' in torch.__version__ else 1)" 2>/dev/null; then
-      echo ">>> Instaluję PyTorch nightly (CUDA 12.8, obsługa Blackwell sm_120)..."
+      echo ">>> Installing PyTorch nightly (CUDA 12.8, Blackwell sm_120 support)..."
       pip uninstall torch torchvision -y 2>/dev/null || true
       pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu128
     fi
 
-    # Pozostałe pakiety
+    # Remaining packages
     if [ -f requirements.txt ]; then
-      echo ">>> Instaluję pozostałe zależności..."
+      echo ">>> Installing remaining dependencies..."
       pip install -r requirements.txt -q
     fi
 

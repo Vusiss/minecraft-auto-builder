@@ -1,0 +1,11 @@
+.local/
+
+# Dane - pobierane przez Dataset_source.ipynb
+data/
+*.csv
+.venv/
+
+.cache/
+__pycache__/
+
+tests/
