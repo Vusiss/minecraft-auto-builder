@@ -182,6 +182,34 @@ dims = db.get_dimensions("small-seashore-house-2")
 # {'x_size': 12, 'y_size': 8, 'z_size': 10, 'total_blocks': 347}
 ```
 
+#### `get_flat_world_table`
+
+```python
+def get_flat_world_table(self, structure: str, base_y: int = -61) -> pd.DataFrame
+```
+
+Returns the structure block table with coordinates remapped for a flat world. Used by [`reward.prepare_target`](reward.md#prepare_target) to build the reward target.
+
+**Remapping rules:**
+
+- `y` — translated so the lowest block sits at `base_y`
+- `x` — translated so `x_min → 0`
+- `z` — translated so `z_min → 0`
+
+**Columns:** `x`, `y`, `z`, `mat` sorted bottom-to-top (ascending `y`), then by `x`, `z`.
+
+**Raises:** `ValueError` if the structure is not found.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `structure` | `str` | — | Structure name |
+| `base_y` | `int` | `-61` | Y coordinate where the lowest block should be placed (grass level on superflat) |
+
+```python
+df = db.get_flat_world_table("small-seashore-house-2")
+# x starts at 0, y starts at -61
+```
+
 ---
 
 ### Download and loading

@@ -9,3 +9,6 @@ data/
 __pycache__/
 
 tests/
+tools/
+logs/
+models/

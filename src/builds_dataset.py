@@ -53,6 +53,27 @@ class MinecraftBuilds:
         counts.columns = ["mat", "count"]
         return counts
 
+    def get_flat_world_table(
+        self,
+        structure: str,
+        base_y: int = -61,
+    ) -> pd.DataFrame:
+        df = self._get_structure_df(structure).copy()
+
+        y_offset = base_y - int(df["y"].min())
+        x_offset = -int(df["x"].min())
+        z_offset = -int(df["z"].min())
+
+        df["y"] = df["y"] + y_offset
+        df["x"] = df["x"] + x_offset
+        df["z"] = df["z"] + z_offset
+
+        return (
+            df[["x", "y", "z", "mat"]]
+            .sort_values(["y", "x", "z"])
+            .reset_index(drop=True)
+        )
+
     def get_dimensions(self, structure: str) -> dict:
         df = self._get_structure_df(structure)
         return {
@@ -142,6 +163,10 @@ def _get_default_db() -> MinecraftBuilds:
     if _default_db is None:
         _default_db = MinecraftBuilds()
     return _default_db
+
+
+def get_flat_world_table(structure: str, base_y: int = -61) -> pd.DataFrame:
+    return _get_default_db().get_flat_world_table(structure, base_y=base_y)
 
 
 def get_block_list(structure: str) -> list[str]:
