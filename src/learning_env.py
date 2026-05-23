@@ -1,69 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
+from env_types import Position, Velocity, Observation, RewardSpec, ActionSpec
 from inventory import Inventory
 from viewer import Viewer
 
-
-# ─── Observation data classes ─────────────────────────────────────────────────
-
-@dataclass
-class Position:
-    x: float = 0.0
-    y: float = 0.0
-    z: float = 0.0
-    yaw: float = 0.0
-    pitch: float = 0.0
-
-
-@dataclass
-class Velocity:
-    x: float = 0.0
-    y: float = 0.0
-    z: float = 0.0
-
-
-@dataclass
-class Observation:
-    position: Position
-    surrounding_blocks: np.ndarray   # shape (3, 3, 3) — block names or IDs
-    target_block: str | None         # raycast_result.target_block, None if not targeting
-    inventory: list[dict]            # [{"slot": int, "id": str, "count": int}, ...]
-    height_info: dict                # {"floor_y": int, "height_above_ground": float}
-    is_on_ground: bool
-    velocity: Velocity
-    block_collisions: list[str]
-    pov: np.ndarray                  # RGB frame (H, W, 3) uint8
-
-
-# ─── Reward spec ──────────────────────────────────────────────────────────────
-
-@dataclass
-class RewardSpec:
-    block_placed: float = 1.0
-    block_broken: float = 0.0
-    step_penalty: float = -0.01
-    fall_off_world: float = -10.0
-    custom: Callable[[Observation, Observation], float] | None = None
-
-
-# ─── Action spec ──────────────────────────────────────────────────────────────
-
-@dataclass
-class ActionSpec:
-    movement: bool = True    # forward / back / left / right / jump / sneak / sprint
-    camera: bool = True      # yaw and pitch delta
-    attack: bool = True      # break blocks
-    use: bool = True         # place blocks / interact
-    hotbar: bool = True      # select hotbar slot 0–8
-    drop: bool = False       # drop held item
-
-
-# ─── Environment ──────────────────────────────────────────────────────────────
 
 class MinecraftEnv:
     def __init__(
@@ -96,12 +40,11 @@ class MinecraftEnv:
 
         self._build_env()
 
-    # ── Setup ─────────────────────────────────────────────────────────────────
-
     def _build_env(self) -> None:
         import craftground
         from craftground import InitialEnvironmentConfig
         from craftground.initial_environment_config import WorldType, GameMode, Difficulty
+        from craftground.environment.action_space import ActionSpaceVersion
 
         config = InitialEnvironmentConfig(
             image_width=self._image_width,
@@ -112,6 +55,13 @@ class MinecraftEnv:
             hud_hidden=not self._use_viewer,
             render_distance=self._render_distance,
             simulation_distance=self._simulation_distance,
+            request_raycast=True,
+            requires_surrounding_blocks=True,
+            generate_structures=False,
+            initial_extra_commands=[
+                "gamemode creative @p",
+                "difficulty peaceful",
+            ],
         )
 
         self._env = craftground.make(
@@ -119,6 +69,7 @@ class MinecraftEnv:
             port=self._port,
             verbose=self._verbose,
             cleanup_world=False,
+            action_space_version=ActionSpaceVersion.V2_MINERL_HUMAN,
         )
 
         if self._use_viewer:
@@ -127,8 +78,6 @@ class MinecraftEnv:
                 height=self._image_height,
                 scale=3,
             )
-
-    # ── Gym interface ─────────────────────────────────────────────────────────
 
     @property
     def action_space(self):
@@ -139,10 +88,10 @@ class MinecraftEnv:
         return self._env.observation_space
 
     def reset(self) -> Observation:
+        raw, _ = self._env.reset()
+
         if self._inventory is not None:
-            raw, _info = self._env.reset(options=self._inventory.reset_options())
-        else:
-            raw, _info = self._env.reset()
+            raw, *_ = self._inventory.apply_after_reset(self._env)
 
         obs = self._parse_obs(raw)
         self._prev_obs = obs
@@ -177,6 +126,43 @@ class MinecraftEnv:
             for key, value in kwargs.items():
                 if key in action:
                     action[key] = value
+        return self._apply_action_spec(action)
+
+    def sample_action(self) -> Any:
+        action = self._env.action_space.sample()
+        return self._apply_action_spec(action)
+
+    def _apply_action_spec(self, action: Any) -> Any:
+        if not isinstance(action, dict):
+            return action
+        spec = self._action_spec
+        if not spec.movement:
+            for key in ("forward", "back", "left", "right", "jump", "sneak", "sprint"):
+                if key in action:
+                    action[key] = False
+        if not spec.camera:
+            if "camera" in action:
+                action["camera"] = np.zeros(2, dtype=np.float32)
+            for key in ("camera_pitch", "camera_yaw"):
+                if key in action:
+                    action[key] = 0.0
+        if not spec.attack:
+            if "attack" in action:
+                action["attack"] = False
+        if not spec.use:
+            if "use" in action:
+                action["use"] = False
+        if not spec.hotbar:
+            for i in range(1, 10):
+                key = f"hotbar.{i}"
+                if key in action:
+                    action[key] = False
+        if not spec.drop:
+            if "drop" in action:
+                action["drop"] = False
+        if not spec.inventory:
+            if "inventory" in action:
+                action["inventory"] = False
         return action
 
     def close(self) -> None:
@@ -190,8 +176,6 @@ class MinecraftEnv:
 
     def __exit__(self, *_) -> None:
         self.close()
-
-    # ── Reward ────────────────────────────────────────────────────────────────
 
     def _compute_reward(self, prev: Observation | None, curr: Observation) -> float:
         if prev is None:
@@ -208,190 +192,115 @@ class MinecraftEnv:
 
         return reward
 
-    # ── Observation parsing ───────────────────────────────────────────────────
+    def _blank_pov(self) -> np.ndarray:
+        return np.zeros((self._image_height, self._image_width, 3), dtype=np.uint8)
 
     def _parse_obs(self, raw) -> Observation:
-        pov = self._extract_pov(raw)
-
-        if isinstance(raw, dict):
-            position        = self._parse_position_dict(raw)
-            surrounding     = self._parse_surrounding_dict(raw)
-            target          = self._parse_target_dict(raw)
-            inventory       = self._parse_inventory_dict(raw)
-            height_info     = self._parse_height_dict(raw)
-            is_on_ground    = bool(raw.get("is_on_ground", True))
-            velocity        = self._parse_velocity_dict(raw)
-            collisions      = self._parse_collisions_dict(raw)
+        if isinstance(raw, dict) and "full" in raw and hasattr(raw["full"], "DESCRIPTOR"):
+            proto = raw["full"]
+            pov   = raw.get("pov") if isinstance(raw.get("pov"), np.ndarray) else \
+                    raw.get("rgb") if isinstance(raw.get("rgb"), np.ndarray) else \
+                    self._blank_pov()
         elif hasattr(raw, "DESCRIPTOR"):
-            position        = self._parse_position_proto(raw)
-            surrounding     = self._parse_surrounding_proto(raw)
-            target          = self._parse_target_proto(raw)
-            inventory       = self._parse_inventory_proto(raw)
-            height_info     = {}
-            is_on_ground    = bool(getattr(raw, "is_on_ground", True))
-            velocity        = self._parse_velocity_proto(raw)
-            collisions      = []
+            proto = raw
+            pov   = self._extract_pov_proto(raw)
         else:
-            position        = Position()
-            surrounding     = np.full((3, 3, 3), "air", dtype=object)
-            target          = None
-            inventory       = []
-            height_info     = {"floor_y": 0, "height_above_ground": 0.0}
-            is_on_ground    = True
-            velocity        = Velocity()
-            collisions      = []
+            return Observation(
+                position=Position(),
+                surrounding_blocks=np.full((3, 3, 3), "air", dtype=object),
+                target_block=None,
+                target_block_pos=None,
+                inventory=[],
+                held_item=None,
+                height_info={"floor_y": 0},
+                is_on_ground=True,
+                velocity=Velocity(),
+                block_collisions=[],
+                pov=self._blank_pov(),
+            )
 
+        inventory              = self._parse_inventory_proto(proto)
+        target_block, target_pos = self._parse_target_proto(proto)
         return Observation(
-            position=position,
-            surrounding_blocks=surrounding,
-            target_block=target,
-            inventory=inventory,
-            height_info=height_info,
-            is_on_ground=is_on_ground,
-            velocity=velocity,
-            block_collisions=collisions,
-            pov=pov,
+            position           = self._parse_position_proto(proto),
+            surrounding_blocks = self._parse_surrounding_proto(proto),
+            target_block       = target_block,
+            target_block_pos   = target_pos,
+            inventory          = inventory,
+            held_item          = inventory[0]["id"] if inventory else None,
+            height_info        = self._parse_height_proto(proto),
+            is_on_ground       = bool(getattr(proto, "is_on_ground", True)),
+            velocity           = self._parse_velocity_proto(proto),
+            block_collisions   = self._parse_collisions_proto(proto),
+            pov                = pov,
         )
 
-    def _extract_pov(self, raw) -> np.ndarray:
-        blank = np.zeros((self._image_height, self._image_width, 3), dtype=np.uint8)
-        if isinstance(raw, dict):
-            for key in ("pov", "rgb", "image"):
-                if key in raw:
-                    try:
-                        return np.asarray(raw[key], dtype=np.uint8)
-                    except Exception:
-                        pass
-        elif hasattr(raw, "image"):
-            try:
-                arr = np.frombuffer(raw.image, dtype=np.uint8)
-                return arr.reshape(self._image_height, self._image_width, 3)
-            except Exception:
-                pass
-        return blank
+    def _extract_pov_proto(self, proto) -> np.ndarray:
+        try:
+            arr = np.frombuffer(proto.image, dtype=np.uint8)
+            return arr.reshape(self._image_height, self._image_width, 3)
+        except Exception:
+            return self._blank_pov()
 
-    def _parse_position_dict(self, raw: dict) -> Position:
-        stats = raw.get("location_stats", raw.get("position", {}))
-        src = stats if isinstance(stats, dict) else {}
+    def _parse_position_proto(self, proto) -> Position:
         return Position(
-            x=float(src.get("x", 0)),
-            y=float(src.get("y", 0)),
-            z=float(src.get("z", 0)),
-            yaw=float(src.get("yaw", 0)),
-            pitch=float(src.get("pitch", 0)),
+            x=float(getattr(proto, "x", 0)),
+            y=float(getattr(proto, "y", 0)),
+            z=float(getattr(proto, "z", 0)),
+            yaw=float(getattr(proto, "yaw", 0)),
+            pitch=float(getattr(proto, "pitch", 0)),
         )
 
-    def _parse_position_proto(self, raw) -> Position:
-        for attr in ("location_stats", "position"):
-            src = getattr(raw, attr, None)
-            if src is not None:
-                return Position(
-                    x=float(getattr(src, "x", 0)),
-                    y=float(getattr(src, "y", 0)),
-                    z=float(getattr(src, "z", 0)),
-                    yaw=float(getattr(src, "yaw", 0)),
-                    pitch=float(getattr(src, "pitch", 0)),
-                )
-        return Position()
+    def _parse_velocity_proto(self, proto) -> Velocity:
+        return Velocity(
+            x=float(getattr(proto, "velocity_x", 0)),
+            y=float(getattr(proto, "velocity_y", 0)),
+            z=float(getattr(proto, "velocity_z", 0)),
+        )
 
-    def _parse_surrounding_dict(self, raw: dict) -> np.ndarray:
-        data = raw.get("surrounding_blocks", raw.get("surroundings"))
-        if data is not None:
-            try:
-                arr = np.asarray(data)
-                return arr.reshape(3, 3, 3)
-            except Exception:
-                pass
-        return np.full((3, 3, 3), "air", dtype=object)
-
-    def _parse_surrounding_proto(self, raw) -> np.ndarray:
-        for attr in ("surrounding_blocks", "surroundings"):
-            data = getattr(raw, attr, None)
-            if data is not None:
-                try:
-                    return np.asarray(list(data)).reshape(3, 3, 3)
-                except Exception:
-                    pass
-        return np.full((3, 3, 3), "air", dtype=object)
-
-    def _parse_target_dict(self, raw: dict) -> str | None:
-        rc = raw.get("raycast_result", raw.get("raycast", {}))
-        src = rc if isinstance(rc, dict) else {}
-        block = src.get("target_block", src.get("block"))
-        return str(block) if block is not None else None
-
-    def _parse_target_proto(self, raw) -> str | None:
-        for attr in ("raycast_result", "raycast"):
-            rc = getattr(raw, attr, None)
-            if rc is not None:
-                block = getattr(rc, "target_block", None)
-                if block:
-                    return str(block)
-        return None
-
-    def _parse_inventory_dict(self, raw: dict) -> list[dict]:
-        entries = raw.get("inventory", [])
+    def _parse_inventory_proto(self, proto) -> list[dict]:
         result = []
-        for item in entries:
-            if isinstance(item, dict):
+        for i, item in enumerate(getattr(proto, "inventory", [])):
+            count = int(getattr(item, "count", 0))
+            if count > 0:
                 result.append({
-                    "slot":  item.get("slot", 0),
-                    "id":    item.get("id", item.get("item", "")),
-                    "count": item.get("count", 0),
-                })
-            elif hasattr(item, "slot"):
-                result.append({
-                    "slot":  getattr(item, "slot", 0),
-                    "id":    getattr(item, "id", ""),
-                    "count": getattr(item, "count", 0),
+                    "slot":  i,
+                    "id":    str(getattr(item, "translation_key", "")),
+                    "count": count,
                 })
         return result
 
-    def _parse_inventory_proto(self, raw) -> list[dict]:
-        entries = getattr(raw, "inventory", [])
+    def _parse_target_proto(
+        self, proto
+    ) -> tuple[str | None, tuple[int, int, int] | None]:
+        rc = getattr(proto, "raycast_result", None)
+        if rc is not None and getattr(rc, "type", 0) == 1:
+            tb = getattr(rc, "target_block", None)
+            if tb:
+                key = getattr(tb, "translation_key", None)
+                name = str(key) if key else None
+                pos  = (int(getattr(tb, "x", 0)),
+                        int(getattr(tb, "y", 0)),
+                        int(getattr(tb, "z", 0)))
+                return name, pos
+        return None, None
+
+    def _parse_surrounding_proto(self, proto) -> np.ndarray:
+        arr = np.full((3, 3, 3), "air", dtype=object)
+        for block in getattr(proto, "surrounding_blocks", []):
+            dx = int(getattr(block, "x", 0)) + 1
+            dy = int(getattr(block, "y", 0)) + 1
+            dz = int(getattr(block, "z", 0)) + 1
+            if 0 <= dx < 3 and 0 <= dy < 3 and 0 <= dz < 3:
+                arr[dx, dy, dz] = str(getattr(block, "translation_key", "air"))
+        return arr
+
+    def _parse_height_proto(self, proto) -> dict:
+        hi = getattr(proto, "height_info", None)
+        return {"floor_y": int(getattr(hi, "height", 0))} if hi else {"floor_y": 0}
+
+    def _parse_collisions_proto(self, proto) -> list[str]:
         return [
-            {
-                "slot":  getattr(item, "slot", 0),
-                "id":    getattr(item, "id", ""),
-                "count": getattr(item, "count", 0),
-            }
-            for item in entries
+            str(getattr(c, "block_name", ""))
+            for c in getattr(proto, "block_collisions", [])
         ]
-
-    def _parse_height_dict(self, raw: dict) -> dict:
-        data = raw.get("height_info", raw.get("terrain", {}))
-        src = data if isinstance(data, dict) else {}
-        return {
-            "floor_y":              src.get("floor_y", 0),
-            "height_above_ground":  src.get("height_above_ground", 0.0),
-        }
-
-    def _parse_velocity_dict(self, raw: dict) -> Velocity:
-        vel = raw.get("velocity", {})
-        if isinstance(vel, dict):
-            return Velocity(
-                x=float(vel.get("x", 0)),
-                y=float(vel.get("y", 0)),
-                z=float(vel.get("z", 0)),
-            )
-        if "velocity_x" in raw:
-            return Velocity(
-                x=float(raw.get("velocity_x", 0)),
-                y=float(raw.get("velocity_y", 0)),
-                z=float(raw.get("velocity_z", 0)),
-            )
-        return Velocity()
-
-    def _parse_velocity_proto(self, raw) -> Velocity:
-        vel = getattr(raw, "velocity", None)
-        if vel is not None:
-            return Velocity(
-                x=float(getattr(vel, "x", 0)),
-                y=float(getattr(vel, "y", 0)),
-                z=float(getattr(vel, "z", 0)),
-            )
-        return Velocity()
-
-    def _parse_collisions_dict(self, raw: dict) -> list[str]:
-        data = raw.get("block_collisions", raw.get("collisions", []))
-        return [str(b) for b in data] if isinstance(data, (list, tuple)) else []
