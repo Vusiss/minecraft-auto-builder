@@ -35,9 +35,29 @@ pkgs.mkShell {
     flite
     git
     curl
+    glm             # GLM headers — provided to cmake offline (no GitHub clone)
   ];
 
-  JAVA_HOME = pkgs.jdk21.home;
+  JAVA_HOME    = pkgs.jdk21.home;
+
+  # Explicit compiler paths so cmake (≥4.0) finds them even when launched
+  # transitively by Gradle — cmake 4.x no longer reliably probes PATH alone.
+  CC  = "${pkgs.gcc}/bin/gcc";
+  CXX = "${pkgs.gcc}/bin/g++";
+
+  # Disable the Gradle daemon so every build inherits the current shell
+  # environment (PATH, CC, CXX). Without this a stale daemon started outside
+  # nix-shell can have a different environment and fail to find the compiler.
+  GRADLE_OPTS = "-Dorg.gradle.daemon=false";
+
+  # cmake 4.x try_compile links an executable, which fails on NixOS because
+  # libstdc++ is in the nix store, not /usr/lib.  The toolchain file switches
+  # the try_compile target to STATIC_LIBRARY (compile-only, no link step).
+  CMAKE_TOOLCHAIN_FILE = "${toString ./.}/nixos-cmake-toolchain.cmake";
+
+  # GLM include root so Python's clean_build_caches() can populate _deps/glm-src
+  # from nix instead of git-cloning from GitHub.
+  GLM_INCLUDE_DIR = "${pkgs.glm}/include";
 
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
     pkgs.libGL
@@ -93,7 +113,8 @@ pkgs.mkShell {
     if ! python -c "import torch; import sys; sys.exit(0 if torch.cuda.get_device_capability()[0] >= 12 and '+cu128' in torch.__version__ else 1)" 2>/dev/null; then
       echo ">>> Installing PyTorch nightly (CUDA 12.8, Blackwell sm_120 support)..."
       pip uninstall torch torchvision -y 2>/dev/null || true
-      pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu128
+      pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cu128
+      pip install --pre torchvision --index-url https://download.pytorch.org/whl/nightly/cu128 --no-deps
     fi
 
     # Remaining packages
