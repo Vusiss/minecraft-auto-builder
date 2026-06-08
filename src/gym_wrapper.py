@@ -25,7 +25,7 @@ from reward import (
 POS_SCALE    = 32.0
 DIST_SCALE   = 32.0
 VEL_SCALE    = 10.0
-CAMERA_SPEED =  5.0   # stopni obrotu kamery na krok
+CAMERA_SPEED =  2.0   # stopni obrotu kamery na krok; 5° powodowało overshooting i oscylacje
 
 # Akcje: forward back left right jump sneak use | pitch(3) yaw(3)
 N_ACTIONS = 9
@@ -38,15 +38,15 @@ N_ACTIONS = 9
 #   [9]    dy_n                     — (target.y − agent.y) / POS_SCALE (błąd pionowy)
 #   [10]   dist3d_n               — dystans 3D / DIST_SCALE
 #   [11]   aim_on_target           — 1 jeśli crosshair sąsiaduje z niezbudowanym docelowym
-#   [12]   yaw_n                   — aktualny yaw / 180
-#   [13]   pitch_n                 — aktualny pitch / 90
+#   [12]   delta_yaw_n             — błąd yaw do nearest unbuilt / 180  (>0: obróć w prawo)
+#   [13]   delta_pitch_n           — błąd pitch do nearest unbuilt / 90  (>0: patrz niżej)
 #   [14]   hor_dist_n             — dystans poziomy / DIST_SCALE
 OBS_DIM = 15
 
 WANDER_TIMEOUT = 200
 
-SPAWN_MIN_R = 4.0
-SPAWN_MAX_R = 6.0
+SPAWN_MIN_R =  2.0
+SPAWN_MAX_R = 20.0
 
 
 class MinecraftBuildEnv(gym.Env):
@@ -121,16 +121,18 @@ class MinecraftBuildEnv(gym.Env):
         radius  = float(self.np_random.uniform(SPAWN_MIN_R, SPAWN_MAX_R))
         spawn_x = cx + radius * math.cos(angle)
         spawn_z = cz + radius * math.sin(angle)
-        spawn_y = float(tgt.y_min) + 1.0
+        spawn_y = float(tgt.y_max) + 2.0   # spawn above structure so target is always below
 
         # Yaw skierowany na centrum, pitch=0 (patrzy poziomo).
         yaw_to_center = math.degrees(math.atan2(-(cx - spawn_x), cz - spawn_z))
 
         self._mc_env.add_commands([
+            # Przywróć dziurę z poprzedniego epizodu: wypełnij cały słup kamieniem
+            (f"fill {tgt.x_min} {scaffold_y} {tgt.z_min} "
+             f"{tgt.x_max} {tgt.y_max} {tgt.z_max} minecraft:stone"),
+            # Wyczyść obszar budowy (scaffold na scaffold_y zostaje)
             (f"fill {tgt.x_min} {tgt.y_min} {tgt.z_min} "
              f"{tgt.x_max} {tgt.y_max} {tgt.z_max} minecraft:air"),
-            (f"fill {tgt.x_min} {scaffold_y} {tgt.z_min} "
-             f"{tgt.x_max} {scaffold_y} {tgt.z_max} minecraft:stone"),
             f"tp @p {spawn_x:.1f} {spawn_y:.1f} {spawn_z:.1f} {yaw_to_center:.1f} 0",
         ])
         mc_obs = self._mc_env.no_op_step()
@@ -265,9 +267,25 @@ class MinecraftBuildEnv(gym.Env):
                     break
         self._last_aim = aim_on_target
 
-        # [12-13] aktualny kąt kamery
-        yaw_n   = obs.position.yaw   / 180.0
-        pitch_n = obs.position.pitch /  90.0
+        # [12-13] błąd kątowy kamery do najbliższego niezbudowanego bloku.
+        # Pozytywna delta_yaw_n → obróć w prawo (a[8]=2).
+        # Pozytywna delta_pitch_n → patrz niżej (a[7]=2).
+        if next_coord is not None:
+            tx, ty, tz = next_coord
+            eye_y = obs.position.y + 1.62
+            ddx = tx + 0.5 - obs.position.x
+            ddy = ty - 0.5 - eye_y   # górna powierzchnia bloku podpierającego (ty-1), nie sam blok powietrzny
+            ddz = tz + 0.5 - obs.position.z
+            hor_to_tgt  = math.sqrt(ddx * ddx + ddz * ddz)
+            # Minecraft yaw convention: 0°=south(+z), 90°=west(-x)
+            desired_yaw   = math.degrees(math.atan2(-ddx, ddz))
+            desired_pitch = math.degrees(math.atan2(-ddy, max(hor_to_tgt, 1e-6)))
+            d_yaw   = (desired_yaw - obs.position.yaw + 180.0) % 360.0 - 180.0
+            d_pitch = desired_pitch - obs.position.pitch
+            delta_yaw_n   = max(-1.0, min(1.0, d_yaw   / 180.0))
+            delta_pitch_n = max(-1.0, min(1.0, d_pitch  /  90.0))
+        else:
+            delta_yaw_n = delta_pitch_n = 0.0
 
         vec = np.array([
             rel_x, rel_z, rel_y,      # [0-2]
@@ -277,8 +295,8 @@ class MinecraftBuildEnv(gym.Env):
             dy_n,                     # [9]
             dist3d_n,                 # [10]
             aim_on_target,            # [11]
-            yaw_n,                    # [12]
-            pitch_n,                  # [13]
+            delta_yaw_n,              # [12]  błąd yaw (>0: obróć w prawo)
+            delta_pitch_n,            # [13]  błąd pitch (>0: patrz niżej)
             hor_dist_n,               # [14]
         ], dtype=np.float32)
 

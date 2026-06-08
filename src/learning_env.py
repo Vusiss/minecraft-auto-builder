@@ -63,6 +63,10 @@ class MinecraftEnv:
             initial_extra_commands=[
                 "gamemode creative @p",
                 "difficulty peaceful",
+                "gamerule doMobSpawning false",
+                "gamerule mobGriefing false",
+                "gamerule doWeatherCycle false",
+                "weather clear",
             ],
         )
 
@@ -70,7 +74,7 @@ class MinecraftEnv:
             initial_env_config=config,
             port=self._port,
             verbose=self._verbose,
-            cleanup_world=False,
+            cleanup_world=True,
             action_space_version=ActionSpaceVersion.V2_MINERL_HUMAN,
         )
 

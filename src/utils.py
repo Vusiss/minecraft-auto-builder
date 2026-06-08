@@ -6,7 +6,7 @@ from item_registry import normalize_block_name
 from reward import StructureTarget, prepare_target
 
 _MAX_INVENTORY_SLOTS = 36
-_FLAT_WORLD_BASE_Y   = -61
+_FLAT_WORLD_BASE_Y   = -60
 
 
 def load_structure(
