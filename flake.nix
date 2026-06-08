@@ -53,10 +53,7 @@
             GLM_INCLUDE_DIR = "${pkgs.glm}/include";
           };
 
-          # cmake ≥4.0 on NixOS needs the toolchain file to avoid link failures
-          # in try_compile (libstdc++ lives in the nix store, not /usr/lib).
           linuxEnv = commonEnv // {
-            CMAKE_TOOLCHAIN_FILE = "${toString ./.}/nixos-cmake-toolchain.cmake";
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [
               libGL libGLU glew glfw libglvnd
               xorg.libX11 xorg.libXrandr xorg.libXinerama
@@ -91,22 +88,42 @@
           # PyTorch nightly + CUDA 12.8 required for RTX 5070 Ti (Blackwell sm_120).
           # cu124 does not support sm_120; nightly cu128 does.
           linuxPyHook = ''
+            # cmake ≥4.0 on NixOS needs the toolchain file to avoid link failures
+            # in try_compile (libstdc++ lives in the nix store, not /usr/lib).
+            # Set via shellHook so $PWD resolves to the real project dir at runtime,
+            # not a frozen nix store path (which changes hash on every flake rebuild).
+            export CMAKE_TOOLCHAIN_FILE="$PWD/nixos-cmake-toolchain.cmake"
+
             export LD_LIBRARY_PATH="/run/opengl-driver/lib:/run/opengl-driver-32/lib:$LD_LIBRARY_PATH"
 
             # Force Mesa EGL — avoids SIGSEGV in libEGL_nvidia.so.0 on XWayland
             export __EGL_VENDOR_LIBRARY_FILENAMES="${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json"
 
             if ! python -c "
-import torch, sys
+import torch, sys, re
+try:
+    import torchvision
+    td  = re.search(r'dev(\d+)', torch.__version__)
+    tvd = re.search(r'dev(\d+)', torchvision.__version__)
+    same_date = td and tvd and td.group(1) == tvd.group(1)
+except ImportError:
+    same_date = False
 ok = (torch.cuda.is_available()
       and torch.cuda.get_device_capability()[0] >= 12
-      and '+cu128' in torch.__version__)
+      and '+cu128' in torch.__version__
+      and same_date)
 sys.exit(0 if ok else 1)" 2>/dev/null; then
               echo ">>> Installing PyTorch nightly (CUDA 12.8, Blackwell sm_120)..."
               pip uninstall torch torchvision -y 2>/dev/null || true
               pip install --pre torch \
                 --index-url https://download.pytorch.org/whl/nightly/cu128
-              pip install --pre torchvision \
+              # Derive matching torchvision version (TV minor = torch minor + 15)
+              TV_MINOR=$(python -c "import torch; print(int(torch.__version__.split('.')[1]) + 15)")
+              TV_DATE=$(python -c "import re,torch; m=re.search(r'dev(\d+)',torch.__version__); print(m.group(1))")
+              TV_CUDA=$(python -c "import re,torch; m=re.search(r'(\+cu\d+)',torch.__version__); print(m.group(1) if m else '+cu128')")
+              pip install --pre "torchvision==0.$TV_MINOR.0.dev$TV_DATE$TV_CUDA" \
+                --index-url https://download.pytorch.org/whl/nightly/cu128 --no-deps 2>/dev/null \
+              || pip install --pre torchvision \
                 --index-url https://download.pytorch.org/whl/nightly/cu128 --no-deps
             fi
 
