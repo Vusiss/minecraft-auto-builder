@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 R_CORRECT_BLOCK  =  5.0
 R_COMPLETION     = 50.0
-R_AIM_STEP       =  0.05
+R_AIM_STEP       =  0.05   # potencjał: bonus za ZDOBYCIE celu, nie za jego trzymanie (nie da się farmić)
 R_PROXIMITY_MAX  =  0.15
 
 P_TIME           = -0.005
@@ -132,9 +132,7 @@ def compute_reward(
         info["below_scaffold"] = P_BELOW_SCAFFOLD
 
     pos = obs.position
-    inside = (target.x_min <= pos.x <= target.x_max and
-              target.y_min <= pos.y <= target.y_max and
-              target.z_min <= pos.z <= target.z_max)
+    inside = _inside_bbox(pos, target)
     if inside:
         info["in_structure"] = P_IN_STRUCTURE
 
@@ -154,9 +152,17 @@ def compute_reward(
     if len(placed_blocks) >= math.ceil(COMPLETION_THRESHOLD * target.total):
         info["completion"] = R_COMPLETION
 
+    # Nagroda za celowanie jako POTENCJAŁ (różnica), nie poziom: +R_AIM_STEP w
+    # kroku zdobycia celu, -R_AIM_STEP w kroku utraty, 0 gdy trzymasz kamerę
+    # nieruchomo. Dzięki temu agent nie farmi punktów samym celowaniem — żeby
+    # zarobić więcej, musi postawić blok.
     tbp = obs.target_block_pos
-    if not inside and tbp is not None and _is_crosshair_adjacent_to_unbuilt(tbp, target, placed_blocks):
-        info["aim"] = R_AIM_STEP
+    curr_aim = 1.0 if (not inside and tbp is not None and
+                       _is_crosshair_adjacent_to_unbuilt(tbp, target, placed_blocks)) else 0.0
+    prev_tbp = prev_obs.target_block_pos
+    prev_aim = 1.0 if (not _inside_bbox(prev_obs.position, target) and prev_tbp is not None and
+                       _is_crosshair_adjacent_to_unbuilt(prev_tbp, target, placed_blocks)) else 0.0
+    info["aim"] = R_AIM_STEP * (curr_aim - prev_aim)
 
     next_coord, next_dist = _nearest_unbuilt(obs, target, placed_blocks)
     prev_phi = PROXIMITY_SCALE / (PROXIMITY_SCALE + prev_near_dist) if prev_near_dist < float("inf") else 0.0
@@ -269,6 +275,12 @@ def _dist_to_bbox(position, target: StructureTarget) -> float:
     dy = max(0.0, target.y_min - y, y - target.y_max)
     dz = max(0.0, target.z_min - z, z - target.z_max)
     return math.sqrt(dx*dx + dy*dy + dz*dz)
+
+
+def _inside_bbox(position, target: StructureTarget) -> bool:
+    return (target.x_min <= position.x <= target.x_max and
+            target.y_min <= position.y <= target.y_max and
+            target.z_min <= position.z <= target.z_max)
 
 
 def _tk_to_id(tk: str) -> str:

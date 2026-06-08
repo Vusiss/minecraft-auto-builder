@@ -45,8 +45,8 @@ OBS_DIM = 15
 
 WANDER_TIMEOUT  = 200
 P_USE_NO_AIM    = -0.3   # kara za naciśnięcie Use gdy crosshair nie jest przy unbuilt target
-AIM_ANGLE_SCALE = 60.0   # stopni; ciągła nagroda za celowanie spada do 0 przy tym błędzie
-R_AIM_ANGLE_MAX =  0.04  # nagroda za idealne wycelowanie (błąd=0°)
+AIM_ANGLE_SCALE = 60.0   # stopni; potencjał celowania spada liniowo do 0 przy tym błędzie
+R_AIM_ANGLE_MAX =  0.04  # maksymalny potencjał celowania (błąd=0°); nagradzana RÓŻNICA, nie poziom
 
 SPAWN_MIN_R =  2.0
 SPAWN_MAX_R = 20.0
@@ -161,28 +161,40 @@ class MinecraftBuildEnv(gym.Env):
         mc_action = self._decode(action)
         mc_obs, _, env_done, truncated, _ = self._mc_env.step(mc_action)
 
+        # Stan, z którego agent podejmował tę akcję (ustawiony przez poprzedni _encode):
+        #   prev_aim_flag — czy crosshair był na celu (dla kary P_USE_NO_AIM),
+        #   prev_aim_pot  — potencjał kątowy tego stanu (dla shapingu różnicowego).
+        prev_aim_flag = self._last_aim
+        prev_aim_pot  = self._angle_potential(
+            self._last_angle_err_deg, self._last_inside,
+        )
+
         reward, info = compute_reward(
             mc_obs, self._prev_obs, self.target,
             self._placed_blocks, self._any_placed_blocks,
         )
 
-        # Kara za losowe naciskanie Use: _last_aim = aim_on_target z poprzedniej obserwacji
-        # (tego co agent widział przed podjęciem tej akcji).
-        if action[6] == 1 and self._last_aim == 0:
+        # Kara za naciśnięcie Use gdy crosshair nie był przy niezbudowanym celu.
+        if action[6] == 1 and prev_aim_flag == 0:
             reward += P_USE_NO_AIM
             info["use_no_aim"] = P_USE_NO_AIM
-
-        # Ciągła nagroda kątowa: gradient od 0° (max) do AIM_ANGLE_SCALE° (zero).
-        # Blokowana gdy agent jest wewnątrz struktury — tam błąd kątowy jest zawsze mały.
-        if not self._last_inside and self._last_angle_err_deg < AIM_ANGLE_SCALE:
-            frac = 1.0 - self._last_angle_err_deg / AIM_ANGLE_SCALE
-            angle_r = R_AIM_ANGLE_MAX * frac
-            reward += angle_r
-            info["aim_angle"] = angle_r
 
         self._step_count += 1
         self._prev_obs    = mc_obs
         self._last_pov    = mc_obs.pov
+
+        # _encode aktualizuje self._last_* do NOWEGO stanu (po akcji).
+        obs_vec = self._encode(mc_obs)
+
+        # Nagroda kątowa jako POTENCJAŁ (różnica), nie poziom: nagradza obrót
+        # kamery W KIERUNKU celu, ale trzymanie nieruchomej kamery daje ΔΦ=0,
+        # więc nie da się farmić punktów samym celowaniem bez stawiania bloków.
+        curr_aim_pot = self._angle_potential(
+            self._last_angle_err_deg, self._last_inside,
+        )
+        angle_r = R_AIM_ANGLE_MAX * (curr_aim_pot - prev_aim_pot)
+        reward += angle_r
+        info["aim_angle"] = angle_r
 
         terminated = env_done or is_terminal(
             mc_obs, self._placed_blocks, self.target,
@@ -202,9 +214,9 @@ class MinecraftBuildEnv(gym.Env):
         info["total"]         = self.target.total
         info["progress"]      = len(self._placed_blocks) / max(self.target.total, 1)
         info["wander_steps"]  = self._wander_steps
-        info["aim_on_target"] = self._last_aim
+        info["aim_on_target"] = prev_aim_flag
 
-        return self._encode(mc_obs), reward, terminated, truncated, info
+        return obs_vec, reward, terminated, truncated, info
 
     def render(self) -> np.ndarray | None:
         if self.render_mode == "rgb_array":
@@ -238,6 +250,16 @@ class MinecraftBuildEnv(gym.Env):
             port=self._port,
             verbose=False,
         )
+
+    @staticmethod
+    def _angle_potential(angle_err_deg: float, inside: bool) -> float:
+        """Potencjał celowania ∈ [0,1]: 1 = idealnie wycelowany w najbliższy
+        niezbudowany blok, 0 = błąd ≥ AIM_ANGLE_SCALE, brak celu, lub agent
+        wewnątrz struktury. Nagradzana jest RÓŻNICA tego potencjału między
+        krokami (potential-based shaping), nie jego poziom."""
+        if inside or angle_err_deg >= AIM_ANGLE_SCALE:
+            return 0.0
+        return 1.0 - angle_err_deg / AIM_ANGLE_SCALE
 
     def _encode(self, obs) -> np.ndarray:
         tgt = self.target
