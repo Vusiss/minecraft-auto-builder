@@ -16,9 +16,10 @@ DEFAULT_STRUCTURE = "dwarven-knife"
 MODEL_DIR         = Path("models")
 PORT              = 8025
 MAX_EP_STEPS      = 10_000
+QUICK_EP_STEPS    = 500
 
 
-def find_model(structure: str, explicit: str | None) -> Path:
+def find_model(structure: str, explicit: str | None, quick: bool = False) -> Path:
     if explicit:
         p = Path(explicit)
         if not p.exists():
@@ -26,17 +27,19 @@ def find_model(structure: str, explicit: str | None) -> Path:
             sys.exit(1)
         return p
 
+    prefix = "quick" if quick else structure
     candidates = [
-        MODEL_DIR / f"{structure}-final.zip",
-        *sorted(MODEL_DIR.glob(f"{structure}_*_steps.zip"), reverse=True),
+        MODEL_DIR / f"{prefix}-final.zip",
+        *sorted(MODEL_DIR.glob(f"{prefix}_*_steps.zip"), reverse=True),
     ]
     for c in candidates:
         if c.exists():
             return c
 
+    hint = "python train.py --quick" if quick else f"python train.py {structure}"
     print(
-        f"[ERROR] No model found for '{structure}' in {MODEL_DIR}/\n"
-        f"Run  python train.py {structure}  first."
+        f"[ERROR] No {'quick ' if quick else ''}model found for '{structure}' in {MODEL_DIR}/\n"
+        f"Run  {hint}  first."
     )
     sys.exit(1)
 
@@ -57,13 +60,14 @@ def run_episode(
         total_reward += reward
         step         += 1
 
-        placed   = info.get("placed", 0)
-        total    = info.get("total",  1)
-        progress = placed / max(total, 1)
+        placed     = info.get("placed",     0)
+        placed_any = info.get("placed_any", 0)
+        total      = info.get("total",      1)
+        progress   = placed / max(total, 1)
 
         print(
             f"\r  ep {episode}  step {step:>5}  "
-            f"placed {placed}/{total}  "
+            f"placed {placed}/{total} (any={placed_any})  "
             f"reward {total_reward:+8.2f}",
             end="",
             flush=True,
@@ -73,7 +77,14 @@ def run_episode(
             print()
             break
 
-    return total_reward, step, progress
+    pos = env._prev_obs.position if env._prev_obs is not None else None
+    if pos is not None:
+        print(
+            f"  final pos  : x={pos.x:.2f}  y={pos.y:.2f}  z={pos.z:.2f}"
+            f"  yaw={pos.yaw:.1f}°  pitch={pos.pitch:.1f}°"
+        )
+
+    return total_reward, step, progress, placed_any
 
 
 def main() -> None:
@@ -83,9 +94,13 @@ def main() -> None:
     parser.add_argument("--episodes",   type=int,  default=1)
     parser.add_argument("--no-viewer",  action="store_true")
     parser.add_argument("--stochastic", action="store_true")
+    parser.add_argument("--quick",      action="store_true",
+                        help="Load the quick-debug model (models/quick-*) "
+                             "and cap episodes at 500 steps")
     args = parser.parse_args()
 
-    model_path = find_model(args.structure, args.model)
+    model_path = find_model(args.structure, args.model, quick=args.quick)
+    max_ep_steps = QUICK_EP_STEPS if args.quick else MAX_EP_STEPS
 
     print("=" * 60)
     print("  Minecraft Auto-Builder — Inference")
@@ -104,7 +119,7 @@ def main() -> None:
         structure_name=args.structure,
         target=tgt,
         inventory=inv,
-        max_steps=MAX_EP_STEPS,
+        max_steps=max_ep_steps,
         port=PORT,
         viewer=not args.no_viewer,
     )
@@ -113,17 +128,18 @@ def main() -> None:
     model = PPO.load(str(model_path), env=env)
 
     deterministic = not args.stochastic
-    rewards, steps, progresses = [], [], []
+    rewards, steps, progresses, placed_anys = [], [], [], []
 
     try:
         for ep in range(1, args.episodes + 1):
-            r, s, p = run_episode(model, env, ep, deterministic=deterministic)
+            r, s, p, pa = run_episode(model, env, ep, deterministic=deterministic)
             rewards.append(r)
             steps.append(s)
             progresses.append(p)
+            placed_anys.append(pa)
             print(
                 f"  → reward={r:+.2f}  steps={s}  "
-                f"progress={p*100:.1f}%  "
+                f"progress={p*100:.1f}%  placed_any={pa}  "
                 f"{'SUCCESS' if p >= 1.0 else 'incomplete'}"
             )
     except KeyboardInterrupt:
@@ -135,6 +151,7 @@ def main() -> None:
         print(f"  Avg reward : {sum(rewards)/len(rewards):+.2f}")
         print(f"  Avg steps  : {sum(steps)/len(steps):.0f}")
         print(f"  Avg progr. : {sum(progresses)/len(progresses)*100:.1f}%")
+        print(f"  Avg any pos: {sum(placed_anys)/len(placed_anys):.1f} blocks")
         print(f"  Successes  : {sum(1 for p in progresses if p >= 1.0)}/{len(progresses)}")
 
     env.close()

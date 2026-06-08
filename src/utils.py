@@ -62,17 +62,39 @@ def load_structure(
     return inv, tgt
 
 
+def _craftground_env_path() -> str | None:
+    try:
+        import craftground as _cg
+        import importlib.resources
+        return str(importlib.resources.files(_cg).joinpath("MinecraftEnv"))
+    except Exception:
+        return None
+
+
 def clean_craftground_saves(env_path: str | None = None) -> None:
+    import glob
     import os
     import shutil
 
-    if env_path is None:
+    # ── socket files ──────────────────────────────────────────────────────────
+    # Stale /tmp/minecraftrl_*.sock files from killed runs cause craftground to
+    # skip all designated ports and make every env fall back to the SAME next
+    # "free" port, so only one server starts successfully and the rest time out.
+    removed_socks = 0
+    for sock in glob.glob("/tmp/minecraftrl_*.sock"):
         try:
-            import craftground as _cg
-            import importlib.resources
-            env_path = str(importlib.resources.files(_cg).joinpath("MinecraftEnv"))
-        except Exception:
-            print("  [clean_saves] Cannot find env_path — skipping cleanup.")
+            os.unlink(sock)
+            removed_socks += 1
+        except OSError:
+            pass
+    if removed_socks:
+        print(f"  [clean_saves] Removed {removed_socks} stale socket file(s).")
+
+    # ── world saves ───────────────────────────────────────────────────────────
+    if env_path is None:
+        env_path = _craftground_env_path()
+        if env_path is None:
+            print("  [clean_saves] Cannot find env_path — skipping save cleanup.")
             return
 
     saves_dir = os.path.join(env_path, "run", "saves")
@@ -91,3 +113,89 @@ def clean_craftground_saves(env_path: str | None = None) -> None:
             f"  [clean_saves] Removed {removed} save "
             f"director{'y' if removed == 1 else 'ies'}."
         )
+
+
+def clean_build_caches(env_path: str | None = None) -> None:
+    """Remove build artifacts corrupted by interrupted (SIGINT) Gradle/cmake runs.
+
+    Called at training startup to prevent failures on the next run after Ctrl-C.
+    Safe to call every time — only removes entries that show signs of truncation.
+    """
+    import os
+    import shutil
+
+    if env_path is None:
+        env_path = _craftground_env_path()
+        if env_path is None:
+            return
+
+    cleaned: list[str] = []
+
+    # Kotlin incremental cache — corrupts when the JVM is killed mid-write.
+    # Symptom: zero-byte .tab / .kni files in the lookups directory.
+    # We only remove *this* sub-directory; the rest of the Gradle build cache
+    # (including compiled .class files and the cmake/native-lib artifacts) is
+    # left intact so that cmake does NOT trigger a full C++ rebuild.
+    kotlin_lookups = os.path.join(
+        env_path, "build", "kotlin", "compileKotlin",
+        "cacheable", "caches-jvm", "lookups",
+    )
+    if os.path.isdir(kotlin_lookups):
+        has_truncated = any(
+            os.path.getsize(os.path.join(kotlin_lookups, f)) == 0
+            for f in os.listdir(kotlin_lookups)
+            if os.path.isfile(os.path.join(kotlin_lookups, f))
+        )
+        if has_truncated:
+            shutil.rmtree(kotlin_lookups, ignore_errors=True)
+            cleaned.append("Kotlin lookup cache (truncated)")
+
+    # GLM cmake dependency ────────────────────────────────────────────────────
+    # craftground fetches GLM via FetchContent (git clone from GitHub).
+    # The nixos-cmake-toolchain.cmake sets FETCHCONTENT_FULLY_DISCONNECTED so
+    # no clone is attempted, but _deps/glm-src must exist with a proper
+    # CMakeLists.txt + headers so cmake can call add_subdirectory() on it.
+    #
+    # We rebuild glm-src from the nix GLM package whenever:
+    #  • glm-src is missing entirely, OR
+    #  • glm-src exists but lacks glm/glm.hpp (partial/failed clone) or
+    #    lacks CMakeLists.txt (not yet populated by us).
+    glm_src = os.path.join(env_path, "_deps", "glm-src")
+    glm_sub = os.path.join(env_path, "_deps", "glm-subbuild")
+    glm_nix = os.environ.get("GLM_INCLUDE_DIR", "")
+
+    glm_ok = (
+        os.path.isfile(os.path.join(glm_src, "glm", "glm.hpp"))
+        and os.path.isfile(os.path.join(glm_src, "CMakeLists.txt"))
+    )
+    if not glm_ok:
+        # Remove broken state (partial clone leaves orphan files that confuse cmake)
+        shutil.rmtree(glm_src, ignore_errors=True)
+        shutil.rmtree(glm_sub, ignore_errors=True)
+
+        if glm_nix and os.path.isfile(os.path.join(glm_nix, "glm", "glm.hpp")):
+            os.makedirs(glm_src, exist_ok=True)
+            # Copy headers: cmake will see glm-src/glm/glm.hpp
+            shutil.copytree(
+                os.path.join(glm_nix, "glm"),
+                os.path.join(glm_src, "glm"),
+                dirs_exist_ok=True,
+            )
+            # Minimal CMakeLists.txt that defines the glm::glm interface target
+            # craftground's native-lib links against.
+            with open(os.path.join(glm_src, "CMakeLists.txt"), "w") as f:
+                f.write(
+                    "cmake_minimum_required(VERSION 3.12)\n"
+                    "project(glm VERSION 0.9.9.8 LANGUAGES NONE)\n"
+                    "add_library(glm INTERFACE)\n"
+                    "add_library(glm::glm ALIAS glm)\n"
+                    "target_include_directories(glm INTERFACE"
+                    ' "${CMAKE_CURRENT_SOURCE_DIR}")\n'
+                    "target_compile_features(glm INTERFACE cxx_std_14)\n"
+                )
+            cleaned.append("populated GLM from nix package")
+        else:
+            cleaned.append("cleared broken GLM fetch (GLM_INCLUDE_DIR not set — re-enter nix-shell)")
+
+    if cleaned:
+        print(f"  [clean_build] {'; '.join(cleaned)}.")

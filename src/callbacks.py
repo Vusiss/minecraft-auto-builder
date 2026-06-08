@@ -1,6 +1,24 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from stable_baselines3.common.callbacks import BaseCallback
+
+
+class VecNormalizeCheckpointCallback(BaseCallback):
+    """Saves VecNormalize running stats alongside every model checkpoint."""
+
+    def __init__(self, save_freq: int, save_path: str, verbose: int = 0) -> None:
+        super().__init__(verbose)
+        self.save_freq = save_freq
+        self.save_path = save_path
+
+    def _on_step(self) -> bool:
+        if self.n_calls % self.save_freq == 0:
+            self.training_env.save(self.save_path)
+            if self.verbose:
+                print(f"VecNormalize stats saved → {self.save_path}")
+        return True
 
 
 class EpisodeStatsCallback(BaseCallback):
@@ -15,6 +33,9 @@ class EpisodeStatsCallback(BaseCallback):
     def _on_step(self) -> bool:
         self._ep_step_buf += 1
         self._ep_rew_buf  += float(self.locals["rewards"][0])
+
+        aim = float(self.locals["infos"][0].get("aim_on_target", 0.0))
+        self.logger.record("episode/aim_on_target", aim)
 
         if self.locals["dones"][0]:
             info     = self.locals["infos"][0]

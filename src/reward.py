@@ -11,21 +11,34 @@ if TYPE_CHECKING:
     from env_types import Observation
 
 
-R_CORRECT_BLOCK   =  5.0
-R_COMPLETION      = 50.0
-R_PROXIMITY_MAX   =  0.10
-R_ORIENTATION_MAX =  0.05
+R_CORRECT_BLOCK  =  5.0   # właściwy blok na właściwej pozycji
+R_ANY_BLOCK      =  1.0   # dowolny blok na pozycji z budowli (zły typ)
+R_COMPLETION     = 50.0
+R_AIM_STEP       =  0.05  # nagroda za każdy krok gdy crosshair sąsiaduje z docelowym
+R_PROXIMITY_MAX  =  0.15  # maks. delta potencjału zbliżania
+R_CLEAR_TARGET   =  1.0   # usunięcie złego bloku z pozycji docelowej
 
-P_WRONG_BLOCK     = -2.0
-P_WASTED          = -1.0
-P_REDUNDANT       = -0.5
-P_WANDERING       = -0.02
-P_TIME            = -0.005
-P_FALL            = -10.0
+P_WRONG_BLOCK    = -1.0   # zły typ bloku na dobrej pozycji (razem z R_ANY_BLOCK)
+P_OUT_OF_BOUNDS  = -2.0   # blok poza obszarem budowli
+P_REDUNDANT      = -0.5   # blok na zajętej już pozycji
+P_WANDERING      = -0.02  # kara per krok × excess_distance
+P_TIME           = -0.005
+P_FALL           = -50.0
+P_BREAK_CORRECT  = -5.0   # zburzenie poprawnie postawionego bloku
+P_BREAK_FLOOR    = -2.0   # zburzenie bloku poniżej y_min (scaffold/ziemia)
+P_BREAK_OTHER    = -0.1   # zburzenie bloku poza budowlą
 
-FALL_Y_THRESHOLD  = -80.0
-WANDERING_MARGIN  =  8.0
-PROXIMITY_SCALE   =  6.0
+FALL_Y_THRESHOLD   = -80.0
+WANDERING_MARGIN   =  8.0
+PROXIMITY_SCALE    =  6.0
+MAX_WANDER_EXCESS  = 15.0
+COMPLETION_THRESHOLD = 0.99
+
+
+@dataclass
+class EpisodeState:
+    """Mutable per-episode counters."""
+    max_progress: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -38,6 +51,7 @@ class StructureTarget:
     x_max: int
     y_max: int
     z_max: int
+    layer_coords: dict  # y -> frozenset of (x, y, z)
 
     @property
     def total(self) -> int:
@@ -68,6 +82,12 @@ def prepare_target(df: "pd.DataFrame") -> StructureTarget:
 
     coords = np.column_stack([xs, ys, zs]).astype(np.float32)
 
+    raw_layers: dict[int, set] = {}
+    for coord in id_map:
+        y = coord[1]
+        raw_layers.setdefault(y, set()).add(coord)
+    layer_coords = {y: frozenset(s) for y, s in raw_layers.items()}
+
     return StructureTarget(
         id_map=id_map,
         coords=coords,
@@ -77,6 +97,7 @@ def prepare_target(df: "pd.DataFrame") -> StructureTarget:
         x_max=int(df["x"].max()),
         y_max=int(df["y"].max()),
         z_max=int(df["z"].max()),
+        layer_coords=layer_coords,
     )
 
 
@@ -88,18 +109,24 @@ def compute_reward(
     prev_obs: "Observation",
     target: StructureTarget,
     placed_blocks: set[Coord],
+    any_placed_blocks: set[Coord] | None = None,
 ) -> tuple[float, dict]:
     info: dict[str, float] = {
-        "correct_block":   0.0,
-        "completion":      0.0,
-        "proximity":       0.0,
-        "orientation":     0.0,
-        "wrong_block":     0.0,
-        "wasted":          0.0,
-        "redundant":       0.0,
-        "wandering":       0.0,
-        "time":            0.0,
-        "fall":            0.0,
+        "correct_block":  0.0,
+        "any_block":      0.0,
+        "completion":     0.0,
+        "proximity":      0.0,
+        "aim":            0.0,
+        "wrong_block":    0.0,
+        "out_of_bounds":  0.0,
+        "redundant":      0.0,
+        "wandering":      0.0,
+        "time":           0.0,
+        "fall":           0.0,
+        "break_correct":  0.0,
+        "break_wrong":    0.0,
+        "break_floor":    0.0,
+        "break_other":    0.0,
     }
 
     info["time"] = P_TIME
@@ -107,15 +134,17 @@ def compute_reward(
     if obs.position.y < FALL_Y_THRESHOLD:
         info["fall"] = P_FALL
 
-    new_placements = _detect_placements(obs, prev_obs)
+    # Snapshot proximity potential BEFORE placements.
+    _, prev_near_dist = _nearest_unbuilt(prev_obs, target, placed_blocks)
 
+    new_placements = _detect_placements(obs, prev_obs)
     for coord, block_id in new_placements:
         if coord in placed_blocks:
             info["redundant"] += P_REDUNDANT
             continue
 
         if coord not in target.id_map:
-            info["wasted"] += P_WASTED
+            info["out_of_bounds"] += P_OUT_OF_BOUNDS
             continue
 
         expected = _base_id(target.id_map[coord])
@@ -124,25 +153,49 @@ def compute_reward(
         if actual == expected:
             info["correct_block"] += R_CORRECT_BLOCK
             placed_blocks.add(coord)
+            if any_placed_blocks is not None:
+                any_placed_blocks.add(coord)
         else:
+            # Trafił w dobrą pozycję ale zły materiał.
+            info["any_block"]   += R_ANY_BLOCK
             info["wrong_block"] += P_WRONG_BLOCK
+            if any_placed_blocks is not None:
+                any_placed_blocks.add(coord)
 
-    if len(placed_blocks) == target.total:
+    for coord, _ in _detect_removals(obs, prev_obs):
+        if any_placed_blocks is not None:
+            any_placed_blocks.discard(coord)
+        if coord in placed_blocks:
+            placed_blocks.discard(coord)
+            info["break_correct"] += P_BREAK_CORRECT
+        elif coord in target.id_map:
+            info["break_wrong"] += R_CLEAR_TARGET
+        elif coord[1] < target.y_min:
+            info["break_floor"] += P_BREAK_FLOOR
+        else:
+            info["break_other"] += P_BREAK_OTHER
+
+    n_placed  = len(placed_blocks)
+    n_total   = target.total
+    threshold = math.ceil(COMPLETION_THRESHOLD * n_total)
+    if n_placed >= threshold:
         info["completion"] = R_COMPLETION
 
-    next_coord, next_dist = _nearest_unbuilt(obs, target, placed_blocks)
+    # Per-step aim reward: crosshair sąsiaduje z niezbudowanym blokiem docelowym.
+    tbp = obs.target_block_pos
+    if tbp is not None and _is_crosshair_adjacent_to_unbuilt(tbp, target, placed_blocks):
+        info["aim"] = R_AIM_STEP
 
-    if next_coord is not None:
-        info["proximity"] = R_PROXIMITY_MAX * (
-            PROXIMITY_SCALE / (PROXIMITY_SCALE + next_dist)
-        )
-        cos_sim = _orientation_cosine(obs, next_coord)
-        info["orientation"] = R_ORIENTATION_MAX * max(0.0, cos_sim)
+    # Potential-based proximity shaping (delta phi).
+    next_coord, next_dist = _nearest_unbuilt(obs, target, placed_blocks)
+    prev_phi = PROXIMITY_SCALE / (PROXIMITY_SCALE + prev_near_dist) if prev_near_dist < float("inf") else 0.0
+    curr_phi = PROXIMITY_SCALE / (PROXIMITY_SCALE + next_dist) if next_coord is not None else 0.0
+    info["proximity"] = R_PROXIMITY_MAX * (curr_phi - prev_phi)
 
     dist_to_bbox = _dist_to_bbox(obs.position, target)
     excess = max(0.0, dist_to_bbox - WANDERING_MARGIN)
     if excess > 0.0:
-        info["wandering"] = P_WANDERING * excess
+        info["wandering"] = P_WANDERING * min(excess, MAX_WANDER_EXCESS)
 
     total = sum(info.values())
     return total, info
@@ -152,14 +205,11 @@ def is_terminal(
     obs: "Observation",
     placed_blocks: set[Coord],
     target: StructureTarget,
-    max_steps: int,
-    step: int,
 ) -> bool:
-    if len(placed_blocks) == target.total:
+    threshold = math.ceil(COMPLETION_THRESHOLD * target.total)
+    if len(placed_blocks) >= threshold:
         return True
     if obs.position.y < FALL_Y_THRESHOLD:
-        return True
-    if step >= max_steps:
         return True
     return False
 
@@ -199,14 +249,45 @@ def _detect_placements(
     placements: list[tuple[Coord, str]] = []
     AIR = "minecraft:air"
 
-    for coord, block_id in curr_world.items():
-        if block_id == AIR:
-            continue
-        prev_block = prev_world.get(coord, AIR)
-        if prev_block == AIR:
-            placements.append((coord, block_id))
+    for coord in set(prev_world.keys()) & set(curr_world.keys()):
+        if prev_world[coord] == AIR and curr_world[coord] != AIR:
+            placements.append((coord, curr_world[coord]))
 
     return placements
+
+
+def _is_crosshair_adjacent_to_unbuilt(
+    crosshair_pos: Coord,
+    target: StructureTarget,
+    placed_blocks: set[Coord],
+) -> bool:
+    """True gdy crosshair jest na bloku sąsiadującym z niezbudowaną pozycją docelową,
+    LUB gdy crosshair jest bezpośrednio na pozycji docelowej (nie powinno się zdarzyć
+    bo to powietrze, ale dla pewności)."""
+    cx, cy, cz = crosshair_pos
+    # Sprawdź sąsiedztwo (Use postawi blok na powierzchni crosshair-bloku)
+    for dx, dy, dz in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)):
+        nb = (cx + dx, cy + dy, cz + dz)
+        if nb in target.id_map and nb not in placed_blocks:
+            return True
+    return False
+
+
+def _detect_removals(
+    obs: "Observation",
+    prev_obs: "Observation",
+) -> list[tuple[Coord, str]]:
+    prev_world = _surrounding_world(prev_obs)
+    curr_world = _surrounding_world(obs)
+
+    removals: list[tuple[Coord, str]] = []
+    AIR = "minecraft:air"
+
+    for coord in set(prev_world.keys()) & set(curr_world.keys()):
+        if prev_world[coord] != AIR and curr_world[coord] == AIR:
+            removals.append((coord, prev_world[coord]))
+
+    return removals
 
 
 def _nearest_unbuilt(
@@ -214,7 +295,8 @@ def _nearest_unbuilt(
     target: StructureTarget,
     placed_blocks: set[Coord],
 ) -> tuple[Coord | None, float]:
-    if len(placed_blocks) == target.total:
+    """Zwraca najbliższy niezbudowany blok docelowy i dystans 3D do niego."""
+    if len(placed_blocks) >= math.ceil(COMPLETION_THRESHOLD * target.total):
         return None, float("inf")
 
     player = np.array(
@@ -235,38 +317,15 @@ def _nearest_unbuilt(
     if len(unbuilt_coords) == 0:
         return None, float("inf")
 
-    diffs  = unbuilt_coords - player
-    dists  = np.linalg.norm(diffs, axis=1)
-    idx    = int(np.argmin(dists))
-    coord  = (
+    diffs = unbuilt_coords - player
+    dists = np.linalg.norm(diffs, axis=1)
+    idx   = int(np.argmin(dists))
+    coord = (
         int(unbuilt_coords[idx, 0]),
         int(unbuilt_coords[idx, 1]),
         int(unbuilt_coords[idx, 2]),
     )
     return coord, float(dists[idx])
-
-
-def _look_vector(obs: "Observation") -> np.ndarray:
-    yaw   = math.radians(obs.position.yaw)
-    pitch = math.radians(obs.position.pitch)
-    cos_p = math.cos(pitch)
-    return np.array([
-        -math.sin(yaw) * cos_p,
-        -math.sin(pitch),
-         math.cos(yaw) * cos_p,
-    ], dtype=np.float64)
-
-
-def _orientation_cosine(obs: "Observation", target_coord: Coord) -> float:
-    dx = target_coord[0] - obs.position.x
-    dy = target_coord[1] - obs.position.y
-    dz = target_coord[2] - obs.position.z
-    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-    if dist < 1e-6:
-        return 0.0
-    to_target = np.array([dx / dist, dy / dist, dz / dist])
-    look      = _look_vector(obs)
-    return float(np.dot(look, to_target))
 
 
 def _dist_to_bbox(position, target: StructureTarget) -> float:

@@ -9,69 +9,171 @@ sys.path.insert(0, str(Path(__file__).parent / "src"))
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import CallbackList, CheckpointCallback
 from stable_baselines3.common.monitor import Monitor
+from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecNormalize
 
-from callbacks import EpisodeStatsCallback
+from callbacks import EpisodeStatsCallback, VecNormalizeCheckpointCallback
 from gym_wrapper import MinecraftBuildEnv
-from utils import clean_craftground_saves, load_structure
+from utils import clean_build_caches, clean_craftground_saves, load_structure
 
 
 DEFAULT_STRUCTURE = "dwarven-knife"
 TOTAL_STEPS       = 500_000
 SAVE_FREQ         = 50_000
 MAX_EP_STEPS      = 10_000
+N_ENVS            = 4      # parallel Minecraft instances; each uses PORT+i
 PORT              = 8025
 LOG_DIR           = Path("logs")
 MODEL_DIR         = Path("models")
+VECNORM_FILENAME  = "vecnormalize.pkl"
 
+# n_steps × N_ENVS = total buffer per PPO update (2048 × 4 = 8192).
+# batch_size must divide evenly into that total.
 PPO_KWARGS = dict(
     n_steps      = 2_048,
-    batch_size   = 64,
+    batch_size   = 512,
     n_epochs     = 10,
     gamma        = 0.99,
     gae_lambda   = 0.95,
     clip_range   = 0.2,
     learning_rate= 3e-4,
-    ent_coef     = 0.01,
+    ent_coef     = 0.02,   # higher entropy bonus encourages exploration (§8.2)
     vf_coef      = 0.5,
     max_grad_norm= 0.5,
     verbose      = 1,
+    policy_kwargs = dict(net_arch=dict(pi=[256, 256], vf=[256, 256])),
+)
+
+# --quick profile: ~1/30 of full training, enough to spot reward trends and bugs.
+# n_steps=512, N_ENVS=1  →  512 steps per PPO update, ~29 updates in 15 k steps.
+# MAX_EP_STEPS=500 forces frequent episode resets so progress/placed signals appear fast.
+# Logs and models go to logs/quick-* / models/quick-* to avoid clobbering production runs.
+QUICK_PROFILE = dict(
+    total_steps  = 15_000,
+    n_envs       = 1,
+    max_ep_steps = 500,
+    save_freq    = 5_000,
+    ppo_overrides= dict(n_steps=512, batch_size=128),
+    log_suffix   = "quick",
+    model_prefix = "quick",
 )
 
 
-def make_env(structure: str, viewer: bool = False) -> Monitor:
+def make_single_env(
+    structure: str, port: int, env_idx: int,
+    max_ep_steps: int = MAX_EP_STEPS,
+    log_suffix: str = "",
+) -> Monitor:
     inv, tgt = load_structure(structure)
     env = MinecraftBuildEnv(
         structure_name=structure,
         target=tgt,
         inventory=inv,
-        max_steps=MAX_EP_STEPS,
-        port=PORT,
-        viewer=viewer,
+        max_steps=max_ep_steps,
+        port=port,
     )
-    return Monitor(env, str(LOG_DIR / structure))
+    tag = f"{structure}_{log_suffix}_{env_idx}" if log_suffix else f"{structure}_{env_idx}"
+    return Monitor(env, str(LOG_DIR / tag))
+
+
+def make_vec_env(
+    structure: str,
+    n_envs: int = N_ENVS,
+    vecnorm_path: Path | None = None,
+    max_ep_steps: int = MAX_EP_STEPS,
+    log_suffix: str = "",
+) -> VecNormalize:
+    fns = [
+        (lambda i: lambda: make_single_env(structure, PORT + i, i, max_ep_steps, log_suffix))(i)
+        for i in range(n_envs)
+    ]
+    vec = DummyVecEnv(fns) if n_envs == 1 else SubprocVecEnv(fns, start_method="fork")
+
+    if vecnorm_path is not None and vecnorm_path.exists():
+        env = VecNormalize.load(str(vecnorm_path), vec)
+        env.training = True
+        print(f"Loaded VecNormalize stats from {vecnorm_path}")
+    else:
+        # clip_reward must exceed R_COMPLETION (50) so the terminal success
+        # signal survives reward normalisation (§7.8 / C2).
+        env = VecNormalize(vec, norm_obs=False, norm_reward=True, clip_reward=60.0)
+    return env
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train PPO on Minecraft Auto-Builder")
-    parser.add_argument("structure", nargs="?", default=DEFAULT_STRUCTURE)
-    parser.add_argument("--steps",   type=int,  default=TOTAL_STEPS)
-    parser.add_argument("--resume",  type=str,  default=None)
+    parser.add_argument("structure",      nargs="?", default=DEFAULT_STRUCTURE)
+    parser.add_argument("--steps",        type=int,  default=None,
+                        help="Override total training steps")
+    parser.add_argument("--n-envs",       type=int,  default=None,
+                        help="Number of parallel Minecraft instances")
+    parser.add_argument("--resume",       type=str,  default=None,
+                        help="Path to saved PPO model (.zip)")
+    parser.add_argument("--vecnormalize", type=str,  default=None,
+                        help="Path to VecNormalize stats (.pkl) used with --resume")
+    parser.add_argument("--quick",        action="store_true",
+                        help="Short debug run (~15 k steps, 1 env, short episodes) "
+                             "to spot trends and bugs without waiting for full training")
     args = parser.parse_args()
+
+    # Resolve effective hyperparameters (--quick sets defaults, explicit flags override).
+    if args.quick:
+        qp          = QUICK_PROFILE
+        total_steps = args.steps  or qp["total_steps"]
+        n_envs      = args.n_envs or qp["n_envs"]
+        max_ep_steps= qp["max_ep_steps"]
+        save_freq   = qp["save_freq"]
+        ppo_kwargs  = {**PPO_KWARGS, **qp["ppo_overrides"]}
+        log_suffix  = qp["log_suffix"]
+        model_prefix= qp["model_prefix"]
+    else:
+        total_steps = args.steps  or TOTAL_STEPS
+        n_envs      = args.n_envs or N_ENVS
+        max_ep_steps= MAX_EP_STEPS
+        save_freq   = SAVE_FREQ
+        ppo_kwargs  = PPO_KWARGS
+        log_suffix  = ""
+        model_prefix= args.structure
 
     LOG_DIR.mkdir(exist_ok=True)
     MODEL_DIR.mkdir(exist_ok=True)
 
     print("=" * 60)
-    print("  Minecraft Auto-Builder — Training")
+    if args.quick:
+        print("  Minecraft Auto-Builder — QUICK DEBUG RUN")
+    else:
+        print("  Minecraft Auto-Builder — Training")
     print("=" * 60)
-    print(f"  structure : {args.structure}")
-    print(f"  steps     : {args.steps:,}")
-    print(f"  resume    : {args.resume or '—'}")
+    print(f"  structure   : {args.structure}")
+    print(f"  steps       : {total_steps:,}")
+    print(f"  n_envs      : {n_envs}  (ports {PORT}–{PORT + n_envs - 1})")
+    print(f"  max_ep_steps: {max_ep_steps:,}")
+    print(f"  n_steps/upd : {ppo_kwargs['n_steps']}  "
+          f"(buffer = {ppo_kwargs['n_steps'] * n_envs:,})")
+    print(f"  resume      : {args.resume or '—'}")
+    if args.quick:
+        updates = total_steps // (ppo_kwargs["n_steps"] * n_envs)
+        print(f"\n  [quick mode] ~{updates} PPO updates, "
+              f"episodes capped at {max_ep_steps} steps")
+        print(f"  Logs  → logs/{log_suffix}-*")
+        print(f"  Model → models/{model_prefix}-*")
     print()
 
     clean_craftground_saves()
+    clean_build_caches()
 
-    env = make_env(args.structure)
+    vecnorm_filename = f"{model_prefix}-vecnormalize.pkl" if args.quick else VECNORM_FILENAME
+    vecnorm_path = Path(args.vecnormalize) if args.vecnormalize else (
+        MODEL_DIR / vecnorm_filename
+    )
+    env = make_vec_env(
+        args.structure,
+        n_envs=n_envs,
+        vecnorm_path=vecnorm_path if args.resume else None,
+        max_ep_steps=max_ep_steps,
+        log_suffix=log_suffix,
+    )
+
+    tb_log_name = f"{args.structure}-{log_suffix}" if log_suffix else args.structure
 
     if args.resume:
         print(f"Resuming from: {args.resume}")
@@ -79,42 +181,49 @@ def main() -> None:
             args.resume,
             env=env,
             tensorboard_log=str(LOG_DIR),
-            **{k: v for k, v in PPO_KWARGS.items() if k != "verbose"},
+            **{k: v for k, v in ppo_kwargs.items() if k != "verbose"},
         )
     else:
         model = PPO(
             policy="MlpPolicy",
             env=env,
             tensorboard_log=str(LOG_DIR),
-            **PPO_KWARGS,
+            **ppo_kwargs,
         )
 
     checkpoint_cb = CheckpointCallback(
-        save_freq   = SAVE_FREQ,
+        save_freq   = save_freq,
         save_path   = str(MODEL_DIR),
-        name_prefix = args.structure,
+        name_prefix = model_prefix,
         verbose     = 1,
     )
+    vecnorm_cb = VecNormalizeCheckpointCallback(
+        save_freq = save_freq,
+        save_path = str(MODEL_DIR / vecnorm_filename),
+        verbose   = 1,
+    )
     stats_cb  = EpisodeStatsCallback(verbose=1)
-    callbacks = CallbackList([checkpoint_cb, stats_cb])
+    callbacks = CallbackList([checkpoint_cb, vecnorm_cb, stats_cb])
 
-    print(f"\nStarting training ({args.steps:,} steps).")
+    print(f"\nStarting training ({total_steps:,} steps).")
     print(f"TensorBoard:  tensorboard --logdir logs/\n")
 
     try:
         model.learn(
-            total_timesteps     = args.steps,
+            total_timesteps     = total_steps,
             callback            = callbacks,
-            tb_log_name         = args.structure,
+            tb_log_name         = tb_log_name,
             reset_num_timesteps = (args.resume is None),
             progress_bar        = True,
         )
     except KeyboardInterrupt:
         print("\n[interrupted — saving current model]")
 
-    final_path = MODEL_DIR / f"{args.structure}-final"
+    final_path = MODEL_DIR / f"{model_prefix}-final"
     model.save(str(final_path))
+    env.save(str(MODEL_DIR / vecnorm_filename))
     print(f"\nModel saved → {final_path}.zip")
+    print(f"VecNormalize stats → {MODEL_DIR / vecnorm_filename}")
 
     env.close()
 

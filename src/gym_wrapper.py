@@ -13,19 +13,40 @@ from reward import (
     compute_reward,
     is_terminal,
     _nearest_unbuilt,
-    _tk_to_id,
+    _dist_to_bbox,
+    WANDERING_MARGIN,
 )
 
+# ---------------------------------------------------------------------------
+# Nowy system: agent może swobodnie obracać kamerą i podchodzić DO bloku.
+# Patrzy na sąsiedni blok i klika Use, żeby postawić docelowy.
+# ---------------------------------------------------------------------------
 
-CAMERA_DELTAS = np.array(
-    [-30.0, -15.0, -5.0, -2.0, 0.0, 2.0, 5.0, 15.0, 30.0], dtype=np.float32
-)
-N_CAM = len(CAMERA_DELTAS)
+POS_SCALE    = 32.0
+DIST_SCALE   = 32.0
+VEL_SCALE    = 10.0
+CAMERA_SPEED =  5.0   # stopni obrotu kamery na krok
 
-POS_SCALE  = 32.0
-DIST_SCALE = 32.0
+# Akcje: forward back left right jump sneak use | pitch(3) yaw(3)
+N_ACTIONS = 9
 
-OBS_DIM = 42
+# Obserwacja (OBS_DIM elementów):
+#   [0-2]  rel_x, rel_z, rel_y     — pozycja względem bbox centre / POS_SCALE
+#   [3-5]  vx, vy, vz              — prędkość / VEL_SCALE
+#   [6]    progress                 — placed / total ∈ [0, 1]
+#   [7-8]  dir_x, dir_z            — poziomy wektor (world frame) do nearest unbuilt
+#   [9]    dy_n                     — (target.y − agent.y) / POS_SCALE (błąd pionowy)
+#   [10]   dist3d_n               — dystans 3D / DIST_SCALE
+#   [11]   aim_on_target           — 1 jeśli crosshair sąsiaduje z niezbudowanym docelowym
+#   [12]   yaw_n                   — aktualny yaw / 180
+#   [13]   pitch_n                 — aktualny pitch / 90
+#   [14]   hor_dist_n             — dystans poziomy / DIST_SCALE
+OBS_DIM = 15
+
+WANDER_TIMEOUT = 200
+
+SPAWN_MIN_R = 4.0
+SPAWN_MAX_R = 6.0
 
 
 class MinecraftBuildEnv(gym.Env):
@@ -51,18 +72,9 @@ class MinecraftBuildEnv(gym.Env):
         self._port          = port
         self._viewer        = viewer
 
-        unique_ids = sorted(set(target.id_map.values()))
-        self._vocab: dict[str, int] = {"minecraft:air": 0}
-        for i, bid in enumerate(unique_ids, start=1):
-            self._vocab[bid] = i
-        self._unknown_idx = len(self._vocab)
-        self._vocab_size  = self._unknown_idx + 1
-
+        # 7 binarnych + pitch(3) + yaw(3)
         self.action_space = spaces.MultiDiscrete(
-            [2, 2, 2, 2, 2, 2, 2,
-             2,
-             N_CAM,
-             N_CAM],
+            [2, 2, 2, 2, 2, 2, 2, 3, 3],
             dtype=np.int64,
         )
 
@@ -72,9 +84,13 @@ class MinecraftBuildEnv(gym.Env):
 
         self._mc_env: MinecraftEnv | None = None
         self._placed_blocks: set[tuple[int, int, int]] = set()
+        self._any_placed_blocks: set[tuple[int, int, int]] = set()
         self._step_count: int = 0
+        self._wander_steps: int = 0
+        self._arrived: bool = False
         self._prev_obs = None
         self._last_pov: np.ndarray = np.zeros((180, 320, 3), dtype=np.uint8)
+        self._last_aim: float = 0.0
 
     def reset(
         self, *, seed: int | None = None, options: dict | None = None
@@ -82,15 +98,51 @@ class MinecraftBuildEnv(gym.Env):
         super().reset(seed=seed)
 
         if self._mc_env is None:
-            self._mc_env = self._make_mc_env()
-            self._mc_env.__enter__()
+            import fcntl
+            _lock = open("/tmp/craftground_build.lock", "w")
+            try:
+                fcntl.flock(_lock.fileno(), fcntl.LOCK_EX)
+                if self._mc_env is None:
+                    self._mc_env = self._make_mc_env()
+                    self._mc_env.__enter__()
+                    mc_obs = self._mc_env.reset()
+            finally:
+                fcntl.flock(_lock.fileno(), fcntl.LOCK_UN)
+                _lock.close()
+        else:
+            mc_obs = self._mc_env.reset()
 
-        mc_obs = self._mc_env.reset()
+        tgt = self.target
+        cx         = (tgt.x_min + tgt.x_max) / 2.0
+        cz         = (tgt.z_min + tgt.z_max) / 2.0
+        scaffold_y = tgt.y_min - 1
 
-        self._placed_blocks = set()
-        self._step_count    = 0
-        self._prev_obs      = mc_obs
-        self._last_pov      = mc_obs.pov
+        angle   = float(self.np_random.uniform(0.0, 2.0 * math.pi))
+        radius  = float(self.np_random.uniform(SPAWN_MIN_R, SPAWN_MAX_R))
+        spawn_x = cx + radius * math.cos(angle)
+        spawn_z = cz + radius * math.sin(angle)
+        spawn_y = float(tgt.y_min) + 1.0
+
+        # Yaw skierowany na centrum, pitch=0 (patrzy poziomo).
+        yaw_to_center = math.degrees(math.atan2(-(cx - spawn_x), cz - spawn_z))
+
+        self._mc_env.add_commands([
+            (f"fill {tgt.x_min} {tgt.y_min} {tgt.z_min} "
+             f"{tgt.x_max} {tgt.y_max} {tgt.z_max} minecraft:air"),
+            (f"fill {tgt.x_min} {scaffold_y} {tgt.z_min} "
+             f"{tgt.x_max} {scaffold_y} {tgt.z_max} minecraft:stone"),
+            f"tp @p {spawn_x:.1f} {spawn_y:.1f} {spawn_z:.1f} {yaw_to_center:.1f} 0",
+        ])
+        mc_obs = self._mc_env.no_op_step()
+
+        self._placed_blocks     = set()
+        self._any_placed_blocks = set()
+        self._step_count        = 0
+        self._wander_steps      = 0
+        self._arrived           = False
+        self._last_aim          = 0.0
+        self._prev_obs          = mc_obs
+        self._last_pov          = mc_obs.pov
 
         return self._encode(mc_obs), {}
 
@@ -103,7 +155,8 @@ class MinecraftBuildEnv(gym.Env):
         mc_obs, _, env_done, truncated, _ = self._mc_env.step(mc_action)
 
         reward, info = compute_reward(
-            mc_obs, self._prev_obs, self.target, self._placed_blocks
+            mc_obs, self._prev_obs, self.target,
+            self._placed_blocks, self._any_placed_blocks,
         )
         self._step_count += 1
         self._prev_obs    = mc_obs
@@ -111,12 +164,23 @@ class MinecraftBuildEnv(gym.Env):
 
         terminated = env_done or is_terminal(
             mc_obs, self._placed_blocks, self.target,
-            max_steps=self.max_steps, step=self._step_count,
         )
+        truncated = truncated or (self._step_count >= self.max_steps)
 
-        info["placed"]   = len(self._placed_blocks)
-        info["total"]    = self.target.total
-        info["progress"] = len(self._placed_blocks) / max(self.target.total, 1)
+        if _dist_to_bbox(mc_obs.position, self.target) <= WANDERING_MARGIN:
+            self._arrived      = True
+            self._wander_steps = 0
+        elif self._arrived:
+            self._wander_steps += 1
+            if self._wander_steps >= WANDER_TIMEOUT:
+                truncated = True
+
+        info["placed"]        = len(self._placed_blocks)
+        info["placed_any"]    = len(self._any_placed_blocks)
+        info["total"]         = self.target.total
+        info["progress"]      = len(self._placed_blocks) / max(self.target.total, 1)
+        info["wander_steps"]  = self._wander_steps
+        info["aim_on_target"] = self._last_aim
 
         return self._encode(mc_obs), reward, terminated, truncated, info
 
@@ -156,59 +220,71 @@ class MinecraftBuildEnv(gym.Env):
     def _encode(self, obs) -> np.ndarray:
         tgt = self.target
 
+        # [0-2] pozycja względem środka bbox
         cx = (tgt.x_min + tgt.x_max) / 2.0
         cy = (tgt.y_min + tgt.y_max) / 2.0
         cz = (tgt.z_min + tgt.z_max) / 2.0
         rel_x = (obs.position.x - cx) / POS_SCALE
-        rel_y = (obs.position.y - cy) / POS_SCALE
         rel_z = (obs.position.z - cz) / POS_SCALE
+        rel_y = (obs.position.y - cy) / POS_SCALE
 
-        yaw_n   = obs.position.yaw   / 180.0
-        pitch_n = obs.position.pitch / 90.0
+        # [3-5] prędkość
+        vx = obs.velocity.x / VEL_SCALE
+        vy = obs.velocity.y / VEL_SCALE
+        vz = obs.velocity.z / VEL_SCALE
 
-        vx, vy, vz = obs.velocity.x, obs.velocity.y, obs.velocity.z
-        on_ground = float(obs.is_on_ground)
-        floor_y_n = obs.height_info.get("floor_y", 0) / POS_SCALE
-
-        px = math.floor(obs.position.x)
-        py = math.floor(obs.position.y)
-        pz = math.floor(obs.position.z)
-        block_feats: list[float] = []
-        for dx in range(3):
-            for dy in range(3):
-                for dz in range(3):
-                    raw = str(obs.surrounding_blocks[dx, dy, dz])
-                    bid = _tk_to_id(raw)
-                    idx = self._vocab.get(bid, self._unknown_idx)
-                    block_feats.append(idx / self._vocab_size)
-
-        next_coord, next_dist = _nearest_unbuilt(obs, tgt, self._placed_blocks)
-        if next_coord is not None:
-            dx = next_coord[0] - obs.position.x
-            dy = next_coord[1] - obs.position.y
-            dz = next_coord[2] - obs.position.z
-            d  = max(next_dist, 1e-6)
-            dir_feat = [dx / d, dy / d, dz / d]
-            dist_n   = next_dist / DIST_SCALE
-        else:
-            dir_feat = [0.0, 0.0, 0.0]
-            dist_n   = 0.0
-
+        # [6] postęp budowy
         progress = len(self._placed_blocks) / max(tgt.total, 1)
 
-        vec = np.array(
-            [rel_x, rel_y, rel_z,
-             yaw_n, pitch_n,
-             vx, vy, vz,
-             on_ground,
-             floor_y_n,
-             *block_feats,
-             *dir_feat,
-             dist_n,
-             progress],
-            dtype=np.float32,
+        # [7-14] nawigacja do najbliższego niezbudowanego bloku
+        next_coord, dist3d = _nearest_unbuilt(obs, tgt, self._placed_blocks)
+        if next_coord is not None:
+            dx_world = next_coord[0] - obs.position.x
+            dz_world = next_coord[2] - obs.position.z
+            dy_world = next_coord[1] - obs.position.y
+            hor_dist = math.sqrt(dx_world ** 2 + dz_world ** 2)
+            d        = max(hor_dist, 1e-6)
+            dir_x    = dx_world / d
+            dir_z    = dz_world / d
+            dy_n     = dy_world / POS_SCALE
+            dist3d_n = dist3d / DIST_SCALE
+            hor_dist_n = hor_dist / DIST_SCALE
+        else:
+            dir_x = dir_z = 0.0
+            dy_n = dist3d_n = hor_dist_n = 0.0
+
+        # [11] czy crosshair sąsiaduje z niezbudowanym blokiem docelowym?
+        tbp = obs.target_block_pos
+        aim_on_target = 0.0
+        if tbp is not None:
+            cx_b, cy_b, cz_b = tbp
+            for ddx, ddy, ddz in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)):
+                nb = (cx_b + ddx, cy_b + ddy, cz_b + ddz)
+                if nb in tgt.id_map and nb not in self._placed_blocks:
+                    aim_on_target = 1.0
+                    break
+        self._last_aim = aim_on_target
+
+        # [12-13] aktualny kąt kamery
+        yaw_n   = obs.position.yaw   / 180.0
+        pitch_n = obs.position.pitch /  90.0
+
+        vec = np.array([
+            rel_x, rel_z, rel_y,      # [0-2]
+            vx, vy, vz,               # [3-5]
+            progress,                 # [6]
+            dir_x, dir_z,             # [7-8]
+            dy_n,                     # [9]
+            dist3d_n,                 # [10]
+            aim_on_target,            # [11]
+            yaw_n,                    # [12]
+            pitch_n,                  # [13]
+            hor_dist_n,               # [14]
+        ], dtype=np.float32)
+
+        assert vec.shape == (OBS_DIM,), (
+            f"OBS_DIM mismatch: got {vec.shape[0]}, expected {OBS_DIM}"
         )
-        assert vec.shape == (OBS_DIM,), f"OBS_DIM mismatch: {vec.shape}"
         return vec
 
     def _decode(self, action: np.ndarray) -> dict:
@@ -223,10 +299,11 @@ class MinecraftBuildEnv(gym.Env):
         mc["right"]   = bool(a[3])
         mc["jump"]    = bool(a[4])
         mc["sneak"]   = bool(a[5])
-        mc["sprint"]  = bool(a[6])
-        mc["use"]     = bool(a[7])
+        mc["use"]     = bool(a[6])
 
-        mc["camera_pitch"] = float(CAMERA_DELTAS[int(a[8])])
-        mc["camera_yaw"]   = float(CAMERA_DELTAS[int(a[9])])
+        # a[7]: 0=góra(-SPEED), 1=bez zmiany, 2=dół(+SPEED)
+        mc["camera_pitch"] = (float(a[7]) - 1.0) * CAMERA_SPEED
+        # a[8]: 0=lewo(-SPEED), 1=bez zmiany, 2=prawo(+SPEED)
+        mc["camera_yaw"]   = (float(a[8]) - 1.0) * CAMERA_SPEED
 
         return mc

@@ -57,6 +57,7 @@ class MinecraftEnv:
             simulation_distance=self._simulation_distance,
             request_raycast=True,
             requires_surrounding_blocks=True,
+            requires_heightmap=True,
             generate_structures=False,
             initial_extra_commands=[
                 "gamemode creative @p",
@@ -93,11 +94,43 @@ class MinecraftEnv:
         if self._inventory is not None:
             raw, *_ = self._inventory.apply_after_reset(self._env)
 
+        # Force flying mode and fix camera to straight-down view (pitch=90°,
+        # yaw=0°). The top-down agent never rotates the camera — it only moves
+        # horizontally / vertically and presses use to place blocks below itself.
+        self._env.add_commands([
+            "data merge entity @p {abilities:{flying:1b,mayfly:1b}}",
+            "tp @p ~ ~ ~ 0 90",
+        ])
+        from craftground.environment.action_space import no_op_v2, no_op
+        import gymnasium
+        if isinstance(self._env.action_space, gymnasium.spaces.Dict):
+            raw, *_ = self._env.step(no_op_v2())
+        else:
+            raw, *_ = self._env.step(no_op())
+
+        obs = self._parse_obs(raw)
+        self._prev_obs = obs
+        return obs
+
+    def add_commands(self, commands: list[str]) -> None:
+        """Queue Minecraft commands to be sent with the next step."""
+        self._env.add_commands(commands)
+
+    def no_op_step(self) -> "Observation":
+        """Flush queued commands by stepping with a no-op action."""
+        from craftground.environment.action_space import no_op_v2, no_op
+        import gymnasium
+        if isinstance(self._env.action_space, gymnasium.spaces.Dict):
+            raw, *_ = self._env.step(no_op_v2())
+        else:
+            raw, *_ = self._env.step(no_op())
         obs = self._parse_obs(raw)
         self._prev_obs = obs
         return obs
 
     def step(self, action) -> tuple[Observation, float, bool, bool, dict]:
+        # Re-send flying mode every tick so landing on ground cannot disable it.
+        self._env.add_commands(["data merge entity @p {abilities:{flying:1b,mayfly:1b}}"])
         raw, _raw_reward, done, truncated, info = self._env.step(action)
         obs = self._parse_obs(raw)
         reward = self._compute_reward(self._prev_obs, obs)
@@ -296,8 +329,10 @@ class MinecraftEnv:
         return arr
 
     def _parse_height_proto(self, proto) -> dict:
-        hi = getattr(proto, "height_info", None)
-        return {"floor_y": int(getattr(hi, "height", 0))} if hi else {"floor_y": 0}
+        entries = list(getattr(proto, "height_info", []))
+        if entries:
+            return {"floor_y": int(getattr(entries[0], "height", 0))}
+        return {"floor_y": 0}
 
     def _parse_collisions_proto(self, proto) -> list[str]:
         return [
