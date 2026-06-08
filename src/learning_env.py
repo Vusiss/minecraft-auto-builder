@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -94,12 +95,8 @@ class MinecraftEnv:
         if self._inventory is not None:
             raw, *_ = self._inventory.apply_after_reset(self._env)
 
-        # Force flying mode and fix camera to straight-down view (pitch=90°,
-        # yaw=0°). The top-down agent never rotates the camera — it only moves
-        # horizontally / vertically and presses use to place blocks below itself.
         self._env.add_commands([
             "data merge entity @p {abilities:{flying:1b,mayfly:1b}}",
-            "tp @p ~ ~ ~ 0 90",
         ])
         from craftground.environment.action_space import no_op_v2, no_op
         import gymnasium
@@ -320,10 +317,18 @@ class MinecraftEnv:
 
     def _parse_surrounding_proto(self, proto) -> np.ndarray:
         arr = np.full((3, 3, 3), "air", dtype=object)
+        # craftground sends ABSOLUTE world coordinates in BlockInfo.x/y/z.
+        # Convert to relative array indices by subtracting the player's block position.
+        px = math.floor(float(getattr(proto, "x", 0)))
+        py = math.floor(float(getattr(proto, "y", 0)))
+        pz = math.floor(float(getattr(proto, "z", 0)))
         for block in getattr(proto, "surrounding_blocks", []):
-            dx = int(getattr(block, "x", 0)) + 1
-            dy = int(getattr(block, "y", 0)) + 1
-            dz = int(getattr(block, "z", 0)) + 1
+            bx = int(getattr(block, "x", 0))
+            by = int(getattr(block, "y", 0))
+            bz = int(getattr(block, "z", 0))
+            dx = (bx - px) + 1
+            dy = (by - py) + 1
+            dz = (bz - pz) + 1
             if 0 <= dx < 3 and 0 <= dy < 3 and 0 <= dz < 3:
                 arr[dx, dy, dz] = str(getattr(block, "translation_key", "air"))
         return arr

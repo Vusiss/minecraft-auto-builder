@@ -33,6 +33,7 @@ WANDERING_MARGIN   =  8.0
 PROXIMITY_SCALE    =  6.0
 MAX_WANDER_EXCESS  = 15.0
 COMPLETION_THRESHOLD = 0.99
+P_CAMERA_SPIN      = -0.001  # per degree of camera rotation per step
 
 
 @dataclass
@@ -121,6 +122,7 @@ def compute_reward(
         "out_of_bounds":  0.0,
         "redundant":      0.0,
         "wandering":      0.0,
+        "camera":         0.0,
         "time":           0.0,
         "fall":           0.0,
         "break_correct":  0.0,
@@ -196,6 +198,14 @@ def compute_reward(
     excess = max(0.0, dist_to_bbox - WANDERING_MARGIN)
     if excess > 0.0:
         info["wandering"] = P_WANDERING * min(excess, MAX_WANDER_EXCESS)
+
+    # Camera spin penalty — penalises random spinning / drifting upward.
+    dpitch = obs.position.pitch - prev_obs.position.pitch
+    dyaw   = obs.position.yaw   - prev_obs.position.yaw
+    dyaw   = (dyaw + 180.0) % 360.0 - 180.0   # unwrap yaw to [-180, 180]
+    cam_delta = abs(dpitch) + abs(dyaw)
+    if cam_delta > 0.5:
+        info["camera"] = P_CAMERA_SPIN * cam_delta
 
     total = sum(info.values())
     return total, info
