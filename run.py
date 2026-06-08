@@ -12,7 +12,7 @@ from gym_wrapper import MinecraftBuildEnv
 from utils import clean_craftground_saves, load_structure
 
 
-DEFAULT_STRUCTURE = "dwarven-knife"
+DEFAULT_STRUCTURE = "medieval-world-barrels"
 MODEL_DIR         = Path("models")
 PORT              = 8025
 MAX_EP_STEPS      = 10_000

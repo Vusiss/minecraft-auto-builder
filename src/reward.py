@@ -22,8 +22,10 @@ P_WANDERING      = -0.02
 P_OUT_OF_BOUNDS  = -2.0
 P_REDUNDANT      = -0.5
 P_FALL           = -50.0
+P_BELOW_SCAFFOLD = -0.05   # per step gdy agent jest poniżej poziomu scaffoldu (y < y_min-1)
+P_IN_STRUCTURE   = -0.05   # per step gdy agent jest wewnątrz bbox struktury
 
-BAD_PITCH_THRESHOLD  = -20.0   # 0°=horizontal, -90°=straight up
+BAD_PITCH_THRESHOLD  = -40.0   # 0°=horizontal, -90°=straight up
 FALL_Y_THRESHOLD     = -80.0
 WANDERING_MARGIN     =  8.0
 MAX_WANDER_EXCESS    = 15.0
@@ -107,22 +109,34 @@ def compute_reward(
     any_placed_blocks: set[Coord] | None = None,
 ) -> tuple[float, dict]:
     info: dict[str, float] = {
-        "correct_block": 0.0,
-        "completion":    0.0,
-        "proximity":     0.0,
-        "aim":           0.0,
-        "out_of_bounds": 0.0,
-        "redundant":     0.0,
-        "wandering":     0.0,
-        "bad_pitch":     0.0,
-        "time":          0.0,
-        "fall":          0.0,
+        "correct_block":  0.0,
+        "completion":     0.0,
+        "proximity":      0.0,
+        "aim":            0.0,
+        "out_of_bounds":  0.0,
+        "redundant":      0.0,
+        "wandering":      0.0,
+        "bad_pitch":      0.0,
+        "below_scaffold": 0.0,
+        "in_structure":   0.0,
+        "time":           0.0,
+        "fall":           0.0,
     }
 
     info["time"] = P_TIME
 
     if obs.position.y < FALL_Y_THRESHOLD:
         info["fall"] = P_FALL
+
+    if obs.position.y < target.y_min - 1:
+        info["below_scaffold"] = P_BELOW_SCAFFOLD
+
+    pos = obs.position
+    inside = (target.x_min <= pos.x <= target.x_max and
+              target.y_min <= pos.y <= target.y_max and
+              target.z_min <= pos.z <= target.z_max)
+    if inside:
+        info["in_structure"] = P_IN_STRUCTURE
 
     _, prev_near_dist = _nearest_unbuilt(prev_obs, target, placed_blocks)
 
@@ -141,7 +155,7 @@ def compute_reward(
         info["completion"] = R_COMPLETION
 
     tbp = obs.target_block_pos
-    if tbp is not None and _is_crosshair_adjacent_to_unbuilt(tbp, target, placed_blocks):
+    if not inside and tbp is not None and _is_crosshair_adjacent_to_unbuilt(tbp, target, placed_blocks):
         info["aim"] = R_AIM_STEP
 
     next_coord, next_dist = _nearest_unbuilt(obs, target, placed_blocks)

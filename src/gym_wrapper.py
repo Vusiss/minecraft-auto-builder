@@ -43,7 +43,10 @@ N_ACTIONS = 9
 #   [14]   hor_dist_n             — dystans poziomy / DIST_SCALE
 OBS_DIM = 15
 
-WANDER_TIMEOUT = 200
+WANDER_TIMEOUT  = 200
+P_USE_NO_AIM    = -0.3   # kara za naciśnięcie Use gdy crosshair nie jest przy unbuilt target
+AIM_ANGLE_SCALE = 60.0   # stopni; ciągła nagroda za celowanie spada do 0 przy tym błędzie
+R_AIM_ANGLE_MAX =  0.04  # nagroda za idealne wycelowanie (błąd=0°)
 
 SPAWN_MIN_R =  2.0
 SPAWN_MAX_R = 20.0
@@ -91,6 +94,8 @@ class MinecraftBuildEnv(gym.Env):
         self._prev_obs = None
         self._last_pov: np.ndarray = np.zeros((180, 320, 3), dtype=np.uint8)
         self._last_aim: float = 0.0
+        self._last_angle_err_deg: float = float("inf")
+        self._last_inside: bool = False
 
     def reset(
         self, *, seed: int | None = None, options: dict | None = None
@@ -121,7 +126,7 @@ class MinecraftBuildEnv(gym.Env):
         radius  = float(self.np_random.uniform(SPAWN_MIN_R, SPAWN_MAX_R))
         spawn_x = cx + radius * math.cos(angle)
         spawn_z = cz + radius * math.sin(angle)
-        spawn_y = float(tgt.y_max) + 2.0   # spawn above structure so target is always below
+        spawn_y = float(tgt.y_max) + 1.0   # y_max+1: wszystkie bloki poniżej I scaffold w zasięgu (4.62 < 5 bloków creative)
 
         # Yaw skierowany na centrum, pitch=0 (patrzy poziomo).
         yaw_to_center = math.degrees(math.atan2(-(cx - spawn_x), cz - spawn_z))
@@ -160,6 +165,21 @@ class MinecraftBuildEnv(gym.Env):
             mc_obs, self._prev_obs, self.target,
             self._placed_blocks, self._any_placed_blocks,
         )
+
+        # Kara za losowe naciskanie Use: _last_aim = aim_on_target z poprzedniej obserwacji
+        # (tego co agent widział przed podjęciem tej akcji).
+        if action[6] == 1 and self._last_aim == 0:
+            reward += P_USE_NO_AIM
+            info["use_no_aim"] = P_USE_NO_AIM
+
+        # Ciągła nagroda kątowa: gradient od 0° (max) do AIM_ANGLE_SCALE° (zero).
+        # Blokowana gdy agent jest wewnątrz struktury — tam błąd kątowy jest zawsze mały.
+        if not self._last_inside and self._last_angle_err_deg < AIM_ANGLE_SCALE:
+            frac = 1.0 - self._last_angle_err_deg / AIM_ANGLE_SCALE
+            angle_r = R_AIM_ANGLE_MAX * frac
+            reward += angle_r
+            info["aim_angle"] = angle_r
+
         self._step_count += 1
         self._prev_obs    = mc_obs
         self._last_pov    = mc_obs.pov
@@ -265,7 +285,16 @@ class MinecraftBuildEnv(gym.Env):
                 if nb in tgt.id_map and nb not in self._placed_blocks:
                     aim_on_target = 1.0
                     break
-        self._last_aim = aim_on_target
+
+        # Wewnątrz bbox struktury agent jest otoczony niezbudowanymi blokami
+        # → aim_on_target=1 zawsze → omija P_USE_NO_AIM i zbiera R_AIM_STEP za darmo.
+        inside = (tgt.x_min <= obs.position.x <= tgt.x_max and
+                  tgt.y_min <= obs.position.y <= tgt.y_max and
+                  tgt.z_min <= obs.position.z <= tgt.z_max)
+        if inside:
+            aim_on_target = 0.0
+        self._last_aim    = aim_on_target
+        self._last_inside = inside
 
         # [12-13] błąd kątowy kamery do najbliższego niezbudowanego bloku.
         # Pozytywna delta_yaw_n → obróć w prawo (a[8]=2).
@@ -282,10 +311,18 @@ class MinecraftBuildEnv(gym.Env):
             desired_pitch = math.degrees(math.atan2(-ddy, max(hor_to_tgt, 1e-6)))
             d_yaw   = (desired_yaw - obs.position.yaw + 180.0) % 360.0 - 180.0
             d_pitch = desired_pitch - obs.position.pitch
-            delta_yaw_n   = max(-1.0, min(1.0, d_yaw   / 180.0))
+            # Gdy agent jest prosto nad celem (hor≈0), atan2(0,0)=0° to artefakt —
+            # yaw nie ma znaczenia gdy patrzymy prosto w dół. Zerujemy sygnał żeby
+            # agent nie kręcił się w kierunku yaw=0°.
+            if hor_to_tgt > 1.5:
+                delta_yaw_n = max(-1.0, min(1.0, d_yaw / 180.0))
+            else:
+                delta_yaw_n = 0.0
             delta_pitch_n = max(-1.0, min(1.0, d_pitch  /  90.0))
+            self._last_angle_err_deg = math.sqrt(d_yaw ** 2 + d_pitch ** 2)
         else:
             delta_yaw_n = delta_pitch_n = 0.0
+            self._last_angle_err_deg = float("inf")
 
         vec = np.array([
             rel_x, rel_z, rel_y,      # [0-2]

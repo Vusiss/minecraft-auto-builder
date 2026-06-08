@@ -16,7 +16,7 @@ from gym_wrapper import MinecraftBuildEnv
 from utils import clean_build_caches, clean_craftground_saves, load_structure
 
 
-DEFAULT_STRUCTURE = "dwarven-knife"
+DEFAULT_STRUCTURE = "medieval-world-barrels"
 TOTAL_STEPS       = 500_000
 SAVE_FREQ         = 50_000
 MAX_EP_STEPS      = 10_000
@@ -36,7 +36,7 @@ PPO_KWARGS = dict(
     gae_lambda   = 0.95,
     clip_range   = 0.2,
     learning_rate= 3e-4,
-    ent_coef     = 0.02,   # higher entropy bonus encourages exploration (§8.2)
+    ent_coef     = 0.005,  # niski bonus entropii — przy 0.02 dominował nad nagrodami za celowanie
     vf_coef      = 0.5,
     max_grad_norm= 0.5,
     verbose      = 1,
