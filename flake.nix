@@ -163,6 +163,35 @@ sys.exit(0 if ok else 1)" 2>/dev/null; then
             echo ""
           '';
 
+          # craftground's bundled CMakeLists clones glm from GitHub via
+          # FetchContent, which breaks offline builds. Rewrite it to consume the
+          # Nix-provided glm (find_package(glm CONFIG)) and put glm on
+          # CMAKE_PREFIX_PATH. Idempotent — safe to re-run, and re-applies the
+          # patch if a craftground reinstall reverts the vendored CMakeLists.
+          craftgroundGlmHook = ''
+            export CMAKE_PREFIX_PATH="${pkgs.glm}''${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+            for f in .venv/lib/python*/site-packages/craftground/MinecraftEnv/src/main/cpp/CMakeLists.txt; do
+              [ -f "$f" ] || continue
+              if grep -q 'FetchContent_MakeAvailable(glm)' "$f"; then
+                python - "$f" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+s = re.sub(
+    r'FetchContent_Declare\(\s*glm\b.*?FetchContent_MakeAvailable\(glm\)',
+    '# glm resolved offline from Nix (find_package patched by flake shellHook)\n'
+    'find_package(glm CONFIG REQUIRED)',
+    s, count=1, flags=re.DOTALL)
+open(p, 'w').write(s)
+print(">>> Patched craftground CMakeLists for offline glm:", p)
+PY
+                d="$(dirname "$f")/../../.."
+                rm -rf "$d/CMakeCache.txt" "$d/CMakeFiles" "$d/cmake_install.cmake" \
+                       "$d/Makefile" "$d/_deps" 2>/dev/null || true
+              fi
+            done
+          '';
+
         in {
           devShells.default = pkgs.mkShell (
             {
@@ -172,6 +201,7 @@ sys.exit(0 if ok else 1)" 2>/dev/null; then
                 ++ pkgs.lib.optionals isDarwin darwinPkgs;
               shellHook = venvHook
                 + (if isLinux then linuxPyHook else darwinPyHook)
+                + craftgroundGlmHook
                 + bannerHook;
             }
             // (if isLinux then linuxEnv else darwinEnv)

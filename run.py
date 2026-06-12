@@ -12,7 +12,7 @@ from gym_wrapper import MinecraftBuildEnv
 from utils import clean_craftground_saves, load_structure
 
 
-DEFAULT_STRUCTURE = "medieval-world-barrels"
+DEFAULT_STRUCTURE = "feudal-japan-gate-torii"
 MODEL_DIR         = Path("models")
 PORT              = 8025
 MAX_EP_STEPS      = 10_000

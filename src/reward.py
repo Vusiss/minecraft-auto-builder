@@ -98,6 +98,35 @@ def prepare_target(df: "pd.DataFrame") -> StructureTarget:
     )
 
 
+_BUILD_NEIGHBORS = ((0, -1, 0), (0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
+
+
+def compute_build_order(target: "StructureTarget") -> list[tuple[int, int, int]]:
+    """Kolejność stawiania od dołu: każdy blok ma w momencie budowy sąsiada,
+    który już istnieje (scaffold pod warstwą y_min lub wcześniej postawiony blok),
+    więc zawsze jest o co oprzeć stawiany blok."""
+    built: set[tuple[int, int, int]] = set()
+    ordered: list[tuple[int, int, int]] = []
+    y_min = target.y_min
+
+    def supported(c: tuple[int, int, int]) -> bool:
+        x, y, z = c
+        if y == y_min:                      # scaffold (y_min-1) pokrywa cały obrys
+            return True
+        return any((x + dx, y + dy, z + dz) in built for dx, dy, dz in _BUILD_NEIGHBORS)
+
+    remaining = set(target.id_map.keys())
+    while remaining:
+        wave = sorted((c for c in remaining if supported(c)), key=lambda c: (c[1], c[0], c[2]))
+        if not wave:                        # bloki wiszące — dorzuć resztę deterministycznie
+            wave = sorted(remaining, key=lambda c: (c[1], c[0], c[2]))
+        for c in wave:
+            ordered.append(c)
+            built.add(c)
+            remaining.discard(c)
+    return ordered
+
+
 Coord = tuple[int, int, int]
 
 

@@ -16,10 +16,14 @@ from gym_wrapper import MinecraftBuildEnv
 from utils import clean_build_caches, clean_craftground_saves, load_structure
 
 
-DEFAULT_STRUCTURE = "medieval-world-barrels"
+DEFAULT_STRUCTURE = "feudal-japan-gate-torii"
 TOTAL_STEPS       = 500_000
 SAVE_FREQ         = 50_000
-MAX_EP_STEPS      = 10_000
+# 1000 zamiast 10 000: przy 10k-krokowych epizodach pełny run 500k dawał
+# ~50 epizodów łącznie (≈12 spawnów na env) — głód różnorodności doświadczeń.
+# Kompetentna polityka potrzebuje ~30-80 kroków/blok, więc 1000 starcza na
+# całą strukturę, a resetów (nowych konfiguracji spawnu) jest 10× więcej.
+MAX_EP_STEPS      = 1_000
 N_ENVS            = 4      # parallel Minecraft instances; each uses PORT+i
 PORT              = 8025
 LOG_DIR           = Path("logs")
@@ -40,7 +44,9 @@ PPO_KWARGS = dict(
     vf_coef      = 0.5,
     max_grad_norm= 0.5,
     verbose      = 1,
-    policy_kwargs = dict(net_arch=dict(pi=[256, 256], vf=[256, 256])),
+    # log_std_init=-1.0 (σ≈0.37 zamiast 1.0): mniejszy szum eksploracji akcji
+    # ciągłych → płynniejszy obrót kamery, mniej naprzemiennego szarpania.
+    policy_kwargs = dict(net_arch=dict(pi=[256, 256], vf=[256, 256]), log_std_init=-1.0),
 )
 
 # --quick profile: ~1/30 of full training, enough to spot reward trends and bugs.
@@ -93,9 +99,11 @@ def make_vec_env(
         env.training = True
         print(f"Loaded VecNormalize stats from {vecnorm_path}")
     else:
-        # clip_reward must exceed R_COMPLETION (50) so the terminal success
-        # signal survives reward normalisation (§7.8 / C2).
-        env = VecNormalize(vec, norm_obs=False, norm_reward=True, clip_reward=60.0)
+        # Bez normalizacji nagród: skala jest projektowana ręcznie, a dzielenie
+        # przez std zwrotów (tło ~0.02/krok) wielokrotnie wzmacniało kary na
+        # starcie treningu. (Dawny warunek „clip_reward > R_COMPLETION" niczego
+        # nie gwarantował — clip działa już PO normalizacji.)
+        env = VecNormalize(vec, norm_obs=False, norm_reward=False)
     return env
 
 

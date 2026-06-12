@@ -22,40 +22,57 @@ class VecNormalizeCheckpointCallback(BaseCallback):
 
 
 class EpisodeStatsCallback(BaseCallback):
+    """Statystyki epizodów ze WSZYSTKICH środowisk wektorowych.
+
+    record_mean zamiast record: record nadpisuje wartość, więc do TensorBoard
+    trafiał punktowy sample z ostatniego kroku (i tylko z env 0) zamiast
+    średniej po krokach/epizodach między dumpami.
+    """
+
     def __init__(self, verbose: int = 0) -> None:
         super().__init__(verbose)
         self._ep_rewards: list[float] = []
         self._ep_placed:  list[float] = []
-        self._ep_steps:   list[int]   = []
-        self._ep_step_buf = 0
-        self._ep_rew_buf  = 0.0
+        self._rew_bufs:  list[float] | None = None
+        self._step_bufs: list[int]   | None = None
 
     def _on_step(self) -> bool:
-        self._ep_step_buf += 1
-        self._ep_rew_buf  += float(self.locals["rewards"][0])
+        rewards = self.locals["rewards"]
+        dones   = self.locals["dones"]
+        infos   = self.locals["infos"]
 
-        aim = float(self.locals["infos"][0].get("aim_on_target", 0.0))
-        self.logger.record("episode/aim_on_target", aim)
+        if self._rew_bufs is None:
+            self._rew_bufs  = [0.0] * len(rewards)
+            self._step_bufs = [0]   * len(rewards)
 
-        if self.locals["dones"][0]:
-            info     = self.locals["infos"][0]
+        for i, info in enumerate(infos):
+            self._rew_bufs[i]  += float(rewards[i])
+            self._step_bufs[i] += 1
+
+            if "aim_on_target" in info:
+                self.logger.record_mean(
+                    "episode/aim_on_target", float(info["aim_on_target"])
+                )
+
+            if not dones[i]:
+                continue
+
             placed   = info.get("placed", 0)
             total    = info.get("total",  1)
             progress = placed / max(total, 1)
 
-            ep_reward = self._ep_rew_buf
-            ep_steps  = self._ep_step_buf
-            self._ep_rew_buf  = 0.0
-            self._ep_step_buf = 0
+            ep_reward = self._rew_bufs[i]
+            ep_steps  = self._step_bufs[i]
+            self._rew_bufs[i]  = 0.0
+            self._step_bufs[i] = 0
 
             self._ep_rewards.append(ep_reward)
             self._ep_placed.append(progress)
-            self._ep_steps.append(ep_steps)
 
-            self.logger.record("episode/reward",   ep_reward)
-            self.logger.record("episode/progress", progress)
-            self.logger.record("episode/placed",   placed)
-            self.logger.record("episode/steps",    ep_steps)
+            self.logger.record_mean("episode/reward",   ep_reward)
+            self.logger.record_mean("episode/progress", progress)
+            self.logger.record_mean("episode/placed",   float(placed))
+            self.logger.record_mean("episode/steps",    float(ep_steps))
 
             n = len(self._ep_rewards)
             if n % 10 == 0:

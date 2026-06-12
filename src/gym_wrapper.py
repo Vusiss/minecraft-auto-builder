@@ -1,55 +1,100 @@
 from __future__ import annotations
 
 import math
-from typing import Any
 
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
 from learning_env import MinecraftEnv, RewardSpec, ActionSpec
-from reward import (
-    StructureTarget,
-    compute_reward,
-    is_terminal,
-    _nearest_unbuilt,
-    _dist_to_bbox,
-    WANDERING_MARGIN,
-)
+from reward import StructureTarget, compute_build_order, _dist_to_bbox
 
 # ---------------------------------------------------------------------------
-# Nowy system: agent może swobodnie obracać kamerą i podchodzić DO bloku.
-# Patrzy na sąsiedni blok i klika Use, żeby postawić docelowy.
+# Agent (przebudowa): sekwencyjne stawianie bloków, jeden cel naraz.
+#
+#   1. dostaje współrzędne JEDNEGO bloku docelowego,
+#   2. podlatuje w pobliże (ale nie bliżej niż DMIN),
+#   3. celuje w blok SĄSIEDNI (wsparcie) od strony celu,
+#   4. gdy geometria jest spełniona (aim_ready), środowisko AUTOMATYCZNIE
+#      stawia blok (setblock) i wyznacza następny cel.
+#
+# AUTO-BUILD zamiast uczonego wyzwalacza: kary za naciśnięcie „buduj" bez
+# wycelowania spychały średnią gaussowskiej akcji wyzwalacza głęboko poniżej
+# zera już w pierwszych update'ach PPO, po czym P(press)→~0 bez żadnej siły
+# powrotnej (gradient entropii nie działa na średnią) — R_BUILD stawał się
+# nieosiągalny do końca treningu. Stawianie i tak jest syntetyczne (setblock),
+# więc wyzwalacz nie modelował niczego rzeczywistego.
+#
+# Sterowanie jest CIĄGŁE (Box) — kamera obraca się płynnie, co eliminuje
+# skokowe szarpanie ±krok charakterystyczne dla akcji dyskretnych. Podejście
+# i celowanie to JEDEN potencjał stanu (nagroda = różnica potencjału, baza
+# resetowana przy zmianie celu): cykle dają netto zero (brak farmienia),
+# a stan nie jest karany absolutnie — absolutna kara za błąd kąta opłacała
+# wycofywanie się od celu (przy pitch≈0 odejście zmniejsza wymagany kąt).
+#
+# Stawianie realizuje środowisko, bo: (a) okno bloków craftground to tylko
+# 3×3×3 wokół gracza, więc bloku stawianego z dystansu ≥1.5 nie dałoby się
+# wykryć; (b) raycast zwraca tylko współrzędne trafionego bloku, bez ściany.
+# setblock przy poprawnym wycelowaniu czyni detekcję/kolejność deterministyczną.
 # ---------------------------------------------------------------------------
 
-POS_SCALE    = 32.0
-DIST_SCALE   = 32.0
-VEL_SCALE    = 10.0
-CAMERA_SPEED =  2.0   # stopni obrotu kamery na krok; 5° powodowało overshooting i oscylacje
+POS_SCALE  = 16.0
+DIST_SCALE = 16.0
+VEL_SCALE  =  5.0
+EYE_HEIGHT =  1.62
 
-# Akcje: forward back left right jump sneak use | pitch(3) yaw(3)
-N_ACTIONS = 9
+CAM_MAX_DEG = 6.0    # maks. obrót kamery na krok = akcja[-1..1] × CAM_MAX_DEG
+MOVE_DEADZONE = 0.3  # martwa strefa akcji ruchu (mniej drgań start/stop)
+# Płynne wygaszanie wpływu yaw blisko celu: przy małym hor kąt do celu jest
+# nadczuły na pozycję (osobliwość atan2 przy hor→0). Poniżej INNER yaw=0,
+# powyżej OUTER pełny, pomiędzy liniowo — eliminuje skoki kamery przy budowie.
+HOR_GUARD_INNER = 1.0
+HOR_GUARD_OUTER = 2.5
 
-# Obserwacja (OBS_DIM elementów):
-#   [0-2]  rel_x, rel_z, rel_y     — pozycja względem bbox centre / POS_SCALE
-#   [3-5]  vx, vy, vz              — prędkość / VEL_SCALE
-#   [6]    progress                 — placed / total ∈ [0, 1]
-#   [7-8]  dir_x, dir_z            — poziomy wektor (world frame) do nearest unbuilt
-#   [9]    dy_n                     — (target.y − agent.y) / POS_SCALE (błąd pionowy)
-#   [10]   dist3d_n               — dystans 3D / DIST_SCALE
-#   [11]   aim_on_target           — 1 jeśli crosshair sąsiaduje z niezbudowanym docelowym
-#   [12]   delta_yaw_n             — błąd yaw do nearest unbuilt / 180  (>0: obróć w prawo)
-#   [13]   delta_pitch_n           — błąd pitch do nearest unbuilt / 90  (>0: patrz niżej)
-#   [14]   hor_dist_n             — dystans poziomy / DIST_SCALE
-OBS_DIM = 15
+# Pas wysokości lotu (budowanie z góry; brak akcji pionowej → brak odlatywania).
+ALT_FLOOR_MARGIN = 1   # podłoga = y_max + 1
+ALT_CEIL_MARGIN  = 3   # sufit  = y_max + 3 (twardy clamp)
 
-WANDER_TIMEOUT  = 200
-P_USE_NO_AIM    = -0.3   # kara za naciśnięcie Use gdy crosshair nie jest przy unbuilt target
-AIM_ANGLE_SCALE = 60.0   # stopni; potencjał celowania spada liniowo do 0 przy tym błędzie
-R_AIM_ANGLE_MAX =  0.04  # maksymalny potencjał celowania (błąd=0°); nagradzana RÓŻNICA, nie poziom
+# Dystans eye → środek bloku docelowego.
+DMIN = 1.5    # spec: nie podchodzić bliżej niż 1.5
+DMAX = 4.5    # górna granica zasięgu budowania
+BUILD_AIM_TOL_DEG = 22.0   # maks. błąd kąta do ściany wsparcia, by budowa się powiodła
 
-SPAWN_MIN_R =  2.0
-SPAWN_MAX_R = 20.0
+# Nagrody / kary. Shaping (podejście + celowanie) to jeden potencjał stanu
+# (patrz _phi) — bez absolutnych kar za stan i bez kar za „złe naciśnięcia"
+# (budowa jest automatyczna przy aim_ready).
+R_BUILD      = 10.0
+R_COMPLETION = 50.0
+R_APPROACH   =  0.6    # waga członu podejścia w potencjale (phi_app ∈ (0,1])
+PHI_AIM      =  0.75   # waga członu celowania w potencjale (1 − ang_err/180)
+P_TIME       = -0.005
+P_FLEW_AWAY  = -20.0
+FLEE_DIST    = 35.0
+
+SPAWN_MIN_R = 4.0
+SPAWN_MAX_R = 8.0    # curriculum-lite: krótkie podejścia na start (docelowo 18)
+
+# Sąsiedzi do szukania wsparcia (NAJPIERW pod spodem — naturalne stawianie na wierzchu).
+NEIGHBORS = ((0, -1, 0), (0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
+
+# Obserwacja (OBS_DIM). Nawigacja (to_fwd/to_side) jest ODDZIELONA od celowania
+# (yaw/pitch): agent dochodzi nad cel ruchem w układzie ciała, a kamerą tylko
+# patrzy w dół — dzięki czemu wygaszenie yaw blisko celu nie psuje nawigacji.
+#   [0] yaw_err_sin   — sin(błąd yaw, wygaszany blisko celu); >0 → cel po prawej
+#   [1] yaw_err_cos   — cos(błąd yaw)
+#   [2] pitch_err_n   — błąd pitch / 90 (signed); >0 → patrz niżej
+#   [3] to_fwd        — kierunek do celu w osi „przód" agenta (∈[-1,1]); do nawigacji
+#   [4] to_side       — kierunek do celu w osi „bok" agenta (∈[-1,1]); do nawigacji
+#   [5] dist_n        — dystans 3D eye→cel / DIST_SCALE
+#   [6] dy_n          — (aim_point.y − eye.y) / POS_SCALE
+#   [7] aim_ready     — 1 gdy w zasięgu i z małym błędem kąta (auto-build stawia blok)
+#   [8] in_range      — 1 gdy d ≤ DMAX
+#   [9] too_close     — 1 gdy d < DMIN
+#   [10] v_fwd        — prędkość w osi „przód" agenta / VEL_SCALE
+#   [11] v_side       — prędkość w osi „bok" agenta / VEL_SCALE
+#   [12] progress     — postawione / total
+#   [13] hor_dist_n   — dystans poziomy eye→cel / DIST_SCALE
+OBS_DIM = 14
 
 
 class MinecraftBuildEnv(gym.Env):
@@ -75,28 +120,36 @@ class MinecraftBuildEnv(gym.Env):
         self._port          = port
         self._viewer        = viewer
 
-        # 7 binarnych + pitch(3) + yaw(3)
-        self.action_space = spaces.MultiDiscrete(
-            [2, 2, 2, 2, 2, 2, 2, 3, 3],
-            dtype=np.int64,
-        )
-
+        # [przód/tył, lewo/prawo, kamera_pitch] ∈ [-1, 1]; yaw zablokowany,
+        # budowa automatyczna przy aim_ready (patrz nagłówek modułu).
+        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(3,), dtype=np.float32)
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(OBS_DIM,), dtype=np.float32
         )
 
+        # Wykonalność z konstrukcji: build order zaczyna od warstwy y_min, a oko
+        # lata na podłodze pasa (y_max+ALT_FLOOR_MARGIN+EYE_HEIGHT). Jeśli sam
+        # pionowy dystans do środka bloku dolnej warstwy przekracza DMAX, żaden
+        # blok nigdy nie będzie in_range i trening jest z góry bezcelowy.
+        min_gap = (target.y_max + ALT_FLOOR_MARGIN + EYE_HEIGHT) - (target.y_min + 0.5)
+        if min_gap > DMAX:
+            raise ValueError(
+                f"Struktura za wysoka dla pasa lotu: pionowy dystans oko→dolna "
+                f"warstwa {min_gap:.2f} m > DMAX={DMAX} m "
+                f"({target.y_max - target.y_min + 1} warstw). Zwiększ DMAX lub "
+                f"obniż pas lotu / wybierz niższą strukturę."
+            )
+
         self._mc_env: MinecraftEnv | None = None
-        self._placed_blocks: set[tuple[int, int, int]] = set()
-        self._any_placed_blocks: set[tuple[int, int, int]] = set()
+        self._build_order: list[tuple[int, int, int]] = []
+        self._target_idx: int = 0
+        self._placed: set[tuple[int, int, int]] = set()
         self._step_count: int = 0
-        self._wander_steps: int = 0
-        self._arrived: bool = False
         self._prev_obs = None
         self._last_pov: np.ndarray = np.zeros((180, 320, 3), dtype=np.uint8)
-        self._last_aim: float = 0.0
-        self._last_angle_err_deg: float = float("inf")
-        self._last_inside: bool = False
+        self._prev_phi: float = 0.0
 
+    # ---------------------------------------------------------------- reset --
     def reset(
         self, *, seed: int | None = None, options: dict | None = None
     ) -> tuple[np.ndarray, dict]:
@@ -118,269 +171,308 @@ class MinecraftBuildEnv(gym.Env):
             mc_obs = self._mc_env.reset()
 
         tgt = self.target
-        cx         = (tgt.x_min + tgt.x_max) / 2.0
-        cz         = (tgt.z_min + tgt.z_max) / 2.0
+        cx = (tgt.x_min + tgt.x_max) / 2.0
+        cz = (tgt.z_min + tgt.z_max) / 2.0
         scaffold_y = tgt.y_min - 1
+
+        # Kolejność budowy PRZED spawnem: kamera startuje wycelowana w punkt
+        # celowania pierwszego bloku. Yaw jest potem zablokowany (spawn to
+        # jedyna szansa, by go ustawić), a wstępny pitch oszczędza ~10-15
+        # kroków rozruchu kamery w każdym epizodzie.
+        self._build_order = compute_build_order(tgt)
+        self._target_idx  = 0
+        self._placed      = set()
+        self._step_count  = 0
 
         angle   = float(self.np_random.uniform(0.0, 2.0 * math.pi))
         radius  = float(self.np_random.uniform(SPAWN_MIN_R, SPAWN_MAX_R))
         spawn_x = cx + radius * math.cos(angle)
         spawn_z = cz + radius * math.sin(angle)
-        spawn_y = float(tgt.y_max) + 1.0   # y_max+1: wszystkie bloki poniżej I scaffold w zasięgu (4.62 < 5 bloków creative)
+        spawn_y = float(tgt.y_max) + ALT_FLOOR_MARGIN   # podłoga pasa lotu
 
-        # Yaw skierowany na centrum, pitch=0 (patrzy poziomo).
-        yaw_to_center = math.degrees(math.atan2(-(cx - spawn_x), cz - spawn_z))
+        T0 = self._build_order[0]
+        S0 = self._support_of(T0)                       # scaffold pod pierwszym blokiem
+        if S0 is not None:
+            d0   = (T0[0] - S0[0], T0[1] - S0[1], T0[2] - S0[2])
+            aim0 = (S0[0] + 0.5 + 0.5 * d0[0],
+                    S0[1] + 0.5 + 0.5 * d0[1],
+                    S0[2] + 0.5 + 0.5 * d0[2])
+        else:
+            aim0 = (T0[0] + 0.5, T0[1] + 0.5, T0[2] + 0.5)
+        eye_y       = spawn_y + EYE_HEIGHT
+        hor0        = math.hypot(aim0[0] - spawn_x, aim0[2] - spawn_z)
+        spawn_yaw   = math.degrees(math.atan2(-(aim0[0] - spawn_x), aim0[2] - spawn_z))
+        spawn_pitch = float(np.clip(
+            math.degrees(math.atan2(eye_y - aim0[1], max(hor0, 1e-6))), 0.0, 60.0))
 
         self._mc_env.add_commands([
-            # Przywróć dziurę z poprzedniego epizodu: wypełnij cały słup kamieniem
+            # Odtwórz świat po poprzednim epizodzie: wypełnij słup kamieniem,
             (f"fill {tgt.x_min} {scaffold_y} {tgt.z_min} "
              f"{tgt.x_max} {tgt.y_max} {tgt.z_max} minecraft:stone"),
-            # Wyczyść obszar budowy (scaffold na scaffold_y zostaje)
+            # następnie wyczyść obszar budowy (scaffold na scaffold_y zostaje).
             (f"fill {tgt.x_min} {tgt.y_min} {tgt.z_min} "
              f"{tgt.x_max} {tgt.y_max} {tgt.z_max} minecraft:air"),
-            f"tp @p {spawn_x:.1f} {spawn_y:.1f} {spawn_z:.1f} {yaw_to_center:.1f} 0",
+            f"tp @p {spawn_x:.1f} {spawn_y:.1f} {spawn_z:.1f} "
+            f"{spawn_yaw:.1f} {spawn_pitch:.1f}",
         ])
+        # Dwa no-op ticki: pierwszy wysyła komendy, drugi gwarantuje obserwację
+        # już PO teleporcie — baza potencjału liczona z pozycji sprzed tp
+        # dawałaby fałszywy skok shapingowy w pierwszym kroku epizodu.
+        self._mc_env.no_op_step()
         mc_obs = self._mc_env.no_op_step()
 
-        self._placed_blocks     = set()
-        self._any_placed_blocks = set()
-        self._step_count        = 0
-        self._wander_steps      = 0
-        self._arrived           = False
-        self._last_aim          = 0.0
-        self._prev_obs          = mc_obs
-        self._last_pov          = mc_obs.pov
+        self._prev_obs = mc_obs
+        self._last_pov = mc_obs.pov
 
-        return self._encode(mc_obs), {}
+        g = self._aim_geometry(mc_obs)
+        self._prev_phi = self._phi(g)
+        return self._build_obs(mc_obs, g), {}
 
+    # ----------------------------------------------------------------- step --
     def step(
         self, action: np.ndarray
     ) -> tuple[np.ndarray, float, bool, bool, dict]:
         assert self._mc_env is not None, "Call reset() before step()."
 
-        mc_action = self._decode(action)
-        mc_obs, _, env_done, truncated, _ = self._mc_env.step(mc_action)
+        a = np.asarray(action, dtype=np.float32)
 
-        # Stan, z którego agent podejmował tę akcję (ustawiony przez poprzedni _encode):
-        #   prev_aim_flag — czy crosshair był na celu (dla kary P_USE_NO_AIM),
-        #   prev_aim_pot  — potencjał kątowy tego stanu (dla shapingu różnicowego).
-        prev_aim_flag = self._last_aim
-        prev_aim_pot  = self._angle_potential(
-            self._last_angle_err_deg, self._last_inside,
-        )
+        mc_obs, _, env_done, truncated, _ = self._mc_env.step(self._decode(a))
 
-        reward, info = compute_reward(
-            mc_obs, self._prev_obs, self.target,
-            self._placed_blocks, self._any_placed_blocks,
-        )
+        g = self._aim_geometry(mc_obs)
+        info: dict[str, float] = {}
+        reward = P_TIME
 
-        # Kara za naciśnięcie Use gdy crosshair nie był przy niezbudowanym celu.
-        if action[6] == 1 and prev_aim_flag == 0:
-            reward += P_USE_NO_AIM
-            info["use_no_aim"] = P_USE_NO_AIM
+        built_now = False
+        if not g["done"]:
+            # Shaping: różnica JEDNEGO potencjału (podejście + celowanie).
+            # Różnica potencjału nie zmienia optymalnej polityki — cykle dają
+            # netto zero, a żaden stan nie jest karany absolutnie, więc nie
+            # opłaca się ani farmić celowania, ani uciekać przed karą za kąt.
+            phi = self._phi(g)
+            info["shaping"] = phi - self._prev_phi
+            reward += phi - self._prev_phi
+            self._prev_phi = phi
+
+            # AUTO-BUILD: spełniona geometria ⇒ blok pada natychmiast. Brak
+            # uczonego wyzwalacza = brak kar za złe naciśnięcia, więc nic nie
+            # wygasza drogi do R_BUILD (patrz nagłówek modułu).
+            if g["aim_ready"]:
+                T   = g["T"]
+                mat = self.target.id_map.get(T, "minecraft:stone")
+                self._mc_env.add_commands([f"setblock {T[0]} {T[1]} {T[2]} {mat}"])
+                self._placed.add(T)
+                self._target_idx += 1
+                reward += R_BUILD
+                info["build"] = R_BUILD
+                built_now = True
 
         self._step_count += 1
-        self._prev_obs    = mc_obs
-        self._last_pov    = mc_obs.pov
+        self._prev_obs = mc_obs
+        self._last_pov = mc_obs.pov
 
-        # _encode aktualizuje self._last_* do NOWEGO stanu (po akcji).
-        obs_vec = self._encode(mc_obs)
+        # Geometria PO ewentualnym przejściu do kolejnego celu (dla obserwacji
+        # i resetu bazy potencjału — bez tego nowy cel dałby fałszywy skok).
+        g_final = self._aim_geometry(mc_obs)
+        if built_now:
+            self._prev_phi = self._phi(g_final)
 
-        # Nagroda kątowa jako POTENCJAŁ (różnica), nie poziom: nagradza obrót
-        # kamery W KIERUNKU celu, ale trzymanie nieruchomej kamery daje ΔΦ=0,
-        # więc nie da się farmić punktów samym celowaniem bez stawiania bloków.
-        curr_aim_pot = self._angle_potential(
-            self._last_angle_err_deg, self._last_inside,
+        completed = self._target_idx >= self.target.total
+        if completed:
+            reward += R_COMPLETION
+            info["completion"] = R_COMPLETION
+
+        # Strażnik wysokości / ucieczki.
+        self._clamp_altitude(mc_obs)
+        flew_away = (
+            mc_obs.position.y > self.target.y_max + ALT_CEIL_MARGIN + 3
+            or _dist_to_bbox(mc_obs.position, self.target) > FLEE_DIST
         )
-        angle_r = R_AIM_ANGLE_MAX * (curr_aim_pot - prev_aim_pot)
-        reward += angle_r
-        info["aim_angle"] = angle_r
+        if flew_away:
+            reward += P_FLEW_AWAY
+            info["flew_away"] = P_FLEW_AWAY
 
-        terminated = env_done or is_terminal(
-            mc_obs, self._placed_blocks, self.target,
-        )
-        truncated = truncated or (self._step_count >= self.max_steps)
+        terminated = env_done or completed or flew_away
+        truncated  = truncated or (self._step_count >= self.max_steps)
 
-        if _dist_to_bbox(mc_obs.position, self.target) <= WANDERING_MARGIN:
-            self._arrived      = True
-            self._wander_steps = 0
-        elif self._arrived:
-            self._wander_steps += 1
-            if self._wander_steps >= WANDER_TIMEOUT:
-                truncated = True
-
-        info["placed"]        = len(self._placed_blocks)
-        info["placed_any"]    = len(self._any_placed_blocks)
+        info["placed"]        = self._target_idx
         info["total"]         = self.target.total
-        info["progress"]      = len(self._placed_blocks) / max(self.target.total, 1)
-        info["wander_steps"]  = self._wander_steps
-        info["aim_on_target"] = prev_aim_flag
+        info["progress"]      = self._target_idx / max(self.target.total, 1)
+        info["aim_on_target"] = 0.0 if g["done"] else (1.0 if g["aim_ready"] else 0.0)
 
-        return obs_vec, reward, terminated, truncated, info
+        return self._build_obs(mc_obs, g_final), reward, terminated, truncated, info
 
+    # --------------------------------------------------------------- render --
     def render(self) -> np.ndarray | None:
-        if self.render_mode == "rgb_array":
-            return self._last_pov
-        return None
+        return self._last_pov if self.render_mode == "rgb_array" else None
 
     def close(self) -> None:
         if self._mc_env is not None:
             self._mc_env.__exit__(None, None, None)
             self._mc_env = None
 
+    # ----------------------------------------------------------- internals --
     def _make_mc_env(self) -> MinecraftEnv:
         return MinecraftEnv(
             inventory=self.inventory,
             viewer=self._viewer,
             reward_spec=RewardSpec(
-                block_placed=0.0,
-                block_broken=0.0,
-                step_penalty=0.0,
-                fall_off_world=0.0,
+                block_placed=0.0, block_broken=0.0,
+                step_penalty=0.0, fall_off_world=0.0,
             ),
             action_spec=ActionSpec(
-                movement=True,
-                camera=True,
-                attack=False,
-                use=True,
-                hotbar=False,
-                drop=False,
-                inventory=False,
+                movement=True, camera=True, attack=False,
+                use=False,                      # budowanie realizuje setblock, nie ręka gracza
+                hotbar=False, drop=False, inventory=False,
             ),
             port=self._port,
             verbose=False,
         )
 
-    @staticmethod
-    def _angle_potential(angle_err_deg: float, inside: bool) -> float:
-        """Potencjał celowania ∈ [0,1]: 1 = idealnie wycelowany w najbliższy
-        niezbudowany blok, 0 = błąd ≥ AIM_ANGLE_SCALE, brak celu, lub agent
-        wewnątrz struktury. Nagradzana jest RÓŻNICA tego potencjału między
-        krokami (potential-based shaping), nie jego poziom."""
-        if inside or angle_err_deg >= AIM_ANGLE_SCALE:
-            return 0.0
-        return 1.0 - angle_err_deg / AIM_ANGLE_SCALE
+    def _decode(self, a: np.ndarray) -> dict:
+        from craftground.environment.action_space import no_op_v2
+        mc = no_op_v2()
+        mc["forward"] = bool(a[0] >  MOVE_DEADZONE)
+        mc["back"]    = bool(a[0] < -MOVE_DEADZONE)
+        mc["right"]   = bool(a[1] >  MOVE_DEADZONE)
+        mc["left"]    = bool(a[1] < -MOVE_DEADZONE)
+        mc["jump"]    = False           # pion zablokowany — agent buduje z góry, nie odlatuje
+        mc["sneak"]   = False
+        # Yaw ZABLOKOWANY: przy budowie z góry yaw jest zbędny (nawigacja ruchem
+        # w układzie ciała, celowanie pitch-em), a tylko umożliwiał kręcenie się
+        # wokół osi. Pitch swobodny — to nim agent patrzy w dół na cel.
+        mc["camera_yaw"]   = 0.0
+        mc["camera_pitch"] = float(np.clip(a[2], -1.0, 1.0)) * CAM_MAX_DEG
+        return mc
 
-    def _encode(self, obs) -> np.ndarray:
+    def _is_occupied(self, c: tuple[int, int, int]) -> bool:
+        if c in self._placed:
+            return True
         tgt = self.target
+        # scaffold: pełna płyta na y_min-1 w obrysie struktury
+        return (c[1] == tgt.y_min - 1 and
+                tgt.x_min <= c[0] <= tgt.x_max and
+                tgt.z_min <= c[2] <= tgt.z_max)
 
-        # [0-2] pozycja względem środka bbox
-        cx = (tgt.x_min + tgt.x_max) / 2.0
-        cy = (tgt.y_min + tgt.y_max) / 2.0
-        cz = (tgt.z_min + tgt.z_max) / 2.0
-        rel_x = (obs.position.x - cx) / POS_SCALE
-        rel_z = (obs.position.z - cz) / POS_SCALE
-        rel_y = (obs.position.y - cy) / POS_SCALE
+    def _support_of(self, T: tuple[int, int, int]) -> tuple[int, int, int] | None:
+        for dx, dy, dz in NEIGHBORS:           # najpierw pod spodem
+            c = (T[0] + dx, T[1] + dy, T[2] + dz)
+            if self._is_occupied(c):
+                return c
+        return None
 
-        # [3-5] prędkość
-        vx = obs.velocity.x / VEL_SCALE
-        vy = obs.velocity.y / VEL_SCALE
-        vz = obs.velocity.z / VEL_SCALE
+    def _aim_geometry(self, obs) -> dict:
+        """Liczy geometrię względem BIEŻĄCEGO celu: dystans, błędy kąta, gotowość
+        budowy oraz potencjały podejścia/celowania. done=True gdy brak celu."""
+        if self._target_idx >= len(self._build_order):
+            return {"done": True}
 
-        # [6] postęp budowy
-        progress = len(self._placed_blocks) / max(tgt.total, 1)
+        p = obs.position
+        eye = np.array([p.x, p.y + EYE_HEIGHT, p.z], dtype=np.float64)
 
-        # [7-14] nawigacja do najbliższego niezbudowanego bloku
-        next_coord, dist3d = _nearest_unbuilt(obs, tgt, self._placed_blocks)
-        if next_coord is not None:
-            dx_world = next_coord[0] - obs.position.x
-            dz_world = next_coord[2] - obs.position.z
-            dy_world = next_coord[1] - obs.position.y
-            hor_dist = math.sqrt(dx_world ** 2 + dz_world ** 2)
-            d        = max(hor_dist, 1e-6)
-            dir_x    = dx_world / d
-            dir_z    = dz_world / d
-            dy_n     = dy_world / POS_SCALE
-            dist3d_n = dist3d / DIST_SCALE
-            hor_dist_n = hor_dist / DIST_SCALE
+        T  = self._build_order[self._target_idx]
+        S  = self._support_of(T)
+        Tc = np.array([T[0] + 0.5, T[1] + 0.5, T[2] + 0.5], dtype=np.float64)
+        d  = float(np.linalg.norm(Tc - eye))
+
+        if S is not None:                      # punkt celowania: ściana wsparcia od strony celu
+            dirv = (T[0] - S[0], T[1] - S[1], T[2] - S[2])
+            aim = np.array([S[0] + 0.5 + 0.5 * dirv[0],
+                            S[1] + 0.5 + 0.5 * dirv[1],
+                            S[2] + 0.5 + 0.5 * dirv[2]], dtype=np.float64)
         else:
-            dir_x = dir_z = 0.0
-            dy_n = dist3d_n = hor_dist_n = 0.0
+            aim = Tc
 
-        # [11] czy crosshair sąsiaduje z niezbudowanym blokiem docelowym?
-        tbp = obs.target_block_pos
-        aim_on_target = 0.0
-        if tbp is not None:
-            cx_b, cy_b, cz_b = tbp
-            for ddx, ddy, ddz in ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)):
-                nb = (cx_b + ddx, cy_b + ddy, cz_b + ddz)
-                if nb in tgt.id_map and nb not in self._placed_blocks:
-                    aim_on_target = 1.0
-                    break
-
-        # Wewnątrz bbox struktury agent jest otoczony niezbudowanymi blokami
-        # → aim_on_target=1 zawsze → omija P_USE_NO_AIM i zbiera R_AIM_STEP za darmo.
-        inside = (tgt.x_min <= obs.position.x <= tgt.x_max and
-                  tgt.y_min <= obs.position.y <= tgt.y_max and
-                  tgt.z_min <= obs.position.z <= tgt.z_max)
-        if inside:
-            aim_on_target = 0.0
-        self._last_aim    = aim_on_target
-        self._last_inside = inside
-
-        # [12-13] błąd kątowy kamery do najbliższego niezbudowanego bloku.
-        # Pozytywna delta_yaw_n → obróć w prawo (a[8]=2).
-        # Pozytywna delta_pitch_n → patrz niżej (a[7]=2).
-        if next_coord is not None:
-            tx, ty, tz = next_coord
-            eye_y = obs.position.y + 1.62
-            ddx = tx + 0.5 - obs.position.x
-            ddy = ty - 0.5 - eye_y   # górna powierzchnia bloku podpierającego (ty-1), nie sam blok powietrzny
-            ddz = tz + 0.5 - obs.position.z
-            hor_to_tgt  = math.sqrt(ddx * ddx + ddz * ddz)
-            # Minecraft yaw convention: 0°=south(+z), 90°=west(-x)
-            desired_yaw   = math.degrees(math.atan2(-ddx, ddz))
-            desired_pitch = math.degrees(math.atan2(-ddy, max(hor_to_tgt, 1e-6)))
-            d_yaw   = (desired_yaw - obs.position.yaw + 180.0) % 360.0 - 180.0
-            d_pitch = desired_pitch - obs.position.pitch
-            # Gdy agent jest prosto nad celem (hor≈0), atan2(0,0)=0° to artefakt —
-            # yaw nie ma znaczenia gdy patrzymy prosto w dół. Zerujemy sygnał żeby
-            # agent nie kręcił się w kierunku yaw=0°.
-            if hor_to_tgt > 1.5:
-                delta_yaw_n = max(-1.0, min(1.0, d_yaw / 180.0))
-            else:
-                delta_yaw_n = 0.0
-            delta_pitch_n = max(-1.0, min(1.0, d_pitch  /  90.0))
-            self._last_angle_err_deg = math.sqrt(d_yaw ** 2 + d_pitch ** 2)
+        vec = aim - eye
+        hor = math.hypot(vec[0], vec[2])
+        desired_pitch = math.degrees(math.atan2(-vec[1], max(hor, 1e-6)))
+        d_pitch = desired_pitch - p.pitch
+        # Wpływ yaw wygaszany PŁYNNIE przy zbliżaniu (patrząc w dół yaw nie zmienia
+        # tego, w co celujemy, a przy hor→0 desired_yaw skacze chaotycznie).
+        if hor <= HOR_GUARD_INNER:
+            yaw_weight = 0.0
+        elif hor >= HOR_GUARD_OUTER:
+            yaw_weight = 1.0
         else:
-            delta_yaw_n = delta_pitch_n = 0.0
-            self._last_angle_err_deg = float("inf")
+            yaw_weight = (hor - HOR_GUARD_INNER) / (HOR_GUARD_OUTER - HOR_GUARD_INNER)
+        desired_yaw = math.degrees(math.atan2(-vec[0], vec[2]))
+        d_yaw   = (((desired_yaw - p.yaw + 180.0) % 360.0 - 180.0)) * yaw_weight
+        ang_err = math.hypot(d_yaw, d_pitch)
 
-        vec = np.array([
-            rel_x, rel_z, rel_y,      # [0-2]
-            vx, vy, vz,               # [3-5]
-            progress,                 # [6]
-            dir_x, dir_z,             # [7-8]
-            dy_n,                     # [9]
-            dist3d_n,                 # [10]
-            aim_on_target,            # [11]
-            delta_yaw_n,              # [12]  błąd yaw (>0: obróć w prawo)
-            delta_pitch_n,            # [13]  błąd pitch (>0: patrz niżej)
-            hor_dist_n,               # [14]
+        # Gotowość budowy z CZYSTEJ geometrii: w zasięgu + mały błąd kąta do ściany
+        # wsparcia. Nie zależymy od raycastu (jego zasięg bywa < dystans do dna),
+        # a obszar budowy jest pusty, więc linia wzroku do wsparcia jest czysta.
+        in_range  = d <= DMAX
+        aim_ready = (S is not None and ang_err < BUILD_AIM_TOL_DEG and in_range)
+
+        return {
+            "done": False, "T": T, "S": S, "eye": eye, "Tc": Tc,
+            "d": d, "hor": hor, "d_yaw": d_yaw, "d_pitch": d_pitch,
+            "ang_err": ang_err, "aim_ready": aim_ready, "in_range": in_range,
+            "too_close": d < DMIN,
+            "phi_app": DIST_SCALE / (DIST_SCALE + max(d, DMIN)),
+        }
+
+    def _phi(self, g: dict) -> float:
+        """Potencjał stanu dla shapingu: rośnie przy zbliżaniu i poprawie
+        celowania. Nagroda = φ(s′) − φ(s), baza resetowana przy zmianie celu,
+        więc shaping nie zmienia optymalnej polityki (telescoping)."""
+        if g["done"]:
+            return 0.0
+        return (R_APPROACH * g["phi_app"]
+                + PHI_AIM * (1.0 - g["ang_err"] / 180.0))
+
+    def _build_obs(self, obs, g: dict) -> np.ndarray:
+        if g["done"]:
+            return np.zeros(OBS_DIM, dtype=np.float32)
+
+        p = obs.position
+        yaw_r = math.radians(p.yaw)
+        fwd_x, fwd_z = -math.sin(yaw_r), math.cos(yaw_r)   # oś „przód" agenta
+        # Oś „prawo" gracza: przy yaw=0 (twarz na +z/południe) prawa ręka to -x,
+        # zgodnie z klawiszem strafe „right" — to_side>0 ⇒ akcja a[1]>0.
+        rgt_x, rgt_z = -fwd_z, fwd_x
+        v_fwd  = (obs.velocity.x * fwd_x + obs.velocity.z * fwd_z) / VEL_SCALE
+        v_side = (obs.velocity.x * rgt_x + obs.velocity.z * rgt_z) / VEL_SCALE
+
+        # Kierunek poziomy do celu w układzie ciała — niezależny od yaw i jego
+        # osobliwości; pozwala nawigować (strafe/forward) bez obracania kamerą.
+        hvx, hvz = g["Tc"][0] - p.x, g["Tc"][2] - p.z
+        hn = math.hypot(hvx, hvz)
+        if hn > 1e-6:
+            to_fwd  = (hvx * fwd_x + hvz * fwd_z) / hn
+            to_side = (hvx * rgt_x + hvz * rgt_z) / hn
+        else:
+            to_fwd = to_side = 0.0
+
+        dyaw_r = math.radians(g["d_yaw"])
+        return np.array([
+            math.sin(dyaw_r),
+            math.cos(dyaw_r),
+            max(-1.0, min(1.0, g["d_pitch"] / 90.0)),
+            to_fwd,
+            to_side,
+            g["d"] / DIST_SCALE,
+            (g["Tc"][1] - g["eye"][1]) / POS_SCALE,
+            1.0 if g["aim_ready"] else 0.0,
+            1.0 if g["in_range"]  else 0.0,
+            1.0 if g["too_close"] else 0.0,
+            v_fwd,
+            v_side,
+            self._target_idx / max(self.target.total, 1),
+            g["hor"] / DIST_SCALE,
         ], dtype=np.float32)
 
-        assert vec.shape == (OBS_DIM,), (
-            f"OBS_DIM mismatch: got {vec.shape[0]}, expected {OBS_DIM}"
-        )
-        return vec
-
-    def _decode(self, action: np.ndarray) -> dict:
-        from craftground.environment.action_space import no_op_v2
-
-        a  = action
-        mc = no_op_v2()
-
-        mc["forward"] = bool(a[0])
-        mc["back"]    = bool(a[1])
-        mc["left"]    = bool(a[2])
-        mc["right"]   = bool(a[3])
-        mc["jump"]    = bool(a[4])
-        mc["sneak"]   = bool(a[5])
-        mc["use"]     = bool(a[6])
-
-        # a[7]: 0=góra(-SPEED), 1=bez zmiany, 2=dół(+SPEED)
-        mc["camera_pitch"] = (float(a[7]) - 1.0) * CAMERA_SPEED
-        # a[8]: 0=lewo(-SPEED), 1=bez zmiany, 2=prawo(+SPEED)
-        mc["camera_yaw"]   = (float(a[8]) - 1.0) * CAMERA_SPEED
-
-        return mc
+    def _clamp_altitude(self, obs) -> None:
+        """Twardo utrzymuje agenta w pasie [y_max+FLOOR, y_max+CEIL] przez tp —
+        gwarancja braku odlatywania i wpadania w strukturę (komenda od następnego
+        ticka)."""
+        floor = self.target.y_max + ALT_FLOOR_MARGIN
+        ceil  = self.target.y_max + ALT_CEIL_MARGIN
+        y = obs.position.y
+        if floor <= y <= ceil:
+            return
+        clamped_y = min(max(y, floor), ceil)
+        # KLUCZOWE: tp tylko po Y (x,z,yaw,pitch = ~, bez zmian). Wcześniej tp
+        # przekazywał yaw/pitch ze STAREJ obserwacji, więc każde zadziałanie
+        # clampa „cofało" kamerę do poprzedniej orientacji — to był ten skok.
+        self._mc_env.add_commands([f"tp @p ~ {clamped_y:.2f} ~"])
