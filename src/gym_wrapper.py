@@ -57,7 +57,7 @@ ALT_CEIL_MARGIN  = 3   # sufit  = y_max + 3 (twardy clamp)
 
 # Dystans eye → środek bloku docelowego.
 DMIN = 1.5    # spec: nie podchodzić bliżej niż 1.5
-DMAX = 4.5    # górna granica zasięgu budowania
+DMAX = 10.0   # próg in_range w obserwacji (setblock nie ma limitu zasięgu)
 BUILD_AIM_TOL_DEG = 22.0   # maks. błąd kąta do ściany wsparcia, by budowa się powiodła
 
 # Nagrody / kary. Shaping (podejście + celowanie) to jeden potencjał stanu
@@ -87,7 +87,7 @@ NEIGHBORS = ((0, -1, 0), (0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)
 #   [4] to_side       — kierunek do celu w osi „bok" agenta (∈[-1,1]); do nawigacji
 #   [5] dist_n        — dystans 3D eye→cel / DIST_SCALE
 #   [6] dy_n          — (aim_point.y − eye.y) / POS_SCALE
-#   [7] aim_ready     — 1 gdy w zasięgu i z małym błędem kąta (auto-build stawia blok)
+#   [7] aim_ready     — 1 gdy mały błąd kąta (auto-build stawia blok przez setblock)
 #   [8] in_range      — 1 gdy d ≤ DMAX
 #   [9] too_close     — 1 gdy d < DMIN
 #   [10] v_fwd        — prędkość w osi „przód" agenta / VEL_SCALE
@@ -126,19 +126,6 @@ class MinecraftBuildEnv(gym.Env):
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(OBS_DIM,), dtype=np.float32
         )
-
-        # Wykonalność z konstrukcji: build order zaczyna od warstwy y_min, a oko
-        # lata na podłodze pasa (y_max+ALT_FLOOR_MARGIN+EYE_HEIGHT). Jeśli sam
-        # pionowy dystans do środka bloku dolnej warstwy przekracza DMAX, żaden
-        # blok nigdy nie będzie in_range i trening jest z góry bezcelowy.
-        min_gap = (target.y_max + ALT_FLOOR_MARGIN + EYE_HEIGHT) - (target.y_min + 0.5)
-        if min_gap > DMAX:
-            raise ValueError(
-                f"Struktura za wysoka dla pasa lotu: pionowy dystans oko→dolna "
-                f"warstwa {min_gap:.2f} m > DMAX={DMAX} m "
-                f"({target.y_max - target.y_min + 1} warstw). Zwiększ DMAX lub "
-                f"obniż pas lotu / wybierz niższą strukturę."
-            )
 
         self._mc_env: MinecraftEnv | None = None
         self._build_order: list[tuple[int, int, int]] = []
@@ -402,7 +389,7 @@ class MinecraftBuildEnv(gym.Env):
         # wsparcia. Nie zależymy od raycastu (jego zasięg bywa < dystans do dna),
         # a obszar budowy jest pusty, więc linia wzroku do wsparcia jest czysta.
         in_range  = d <= DMAX
-        aim_ready = (S is not None and ang_err < BUILD_AIM_TOL_DEG and in_range)
+        aim_ready = (S is not None and ang_err < BUILD_AIM_TOL_DEG)
 
         return {
             "done": False, "T": T, "S": S, "eye": eye, "Tc": Tc,
