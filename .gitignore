@@ -12,3 +12,5 @@ tools/
 logs/
 
 *.cmake
+
+docs/specyfikacja-rl.md
