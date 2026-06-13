@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
@@ -9,13 +10,13 @@ sys.path.insert(0, str(Path(__file__).parent / "src"))
 from stable_baselines3 import PPO
 
 from gym_wrapper import MinecraftBuildEnv
-from utils import clean_craftground_saves, load_structure
+from utils import clean_craftground_saves, resolve_structure
 
 
-DEFAULT_STRUCTURE = "feudal-japan-gate-torii"
+DEFAULT_STRUCTURE = "small-industrial-crane" #"fantasy-small-pink-tree-2"
 MODEL_DIR         = Path("models")
 PORT              = 8025
-MAX_EP_STEPS      = 10_000
+MAX_EP_STEPS      = 20_000
 QUICK_EP_STEPS    = 500
 
 
@@ -31,6 +32,10 @@ def find_model(structure: str, explicit: str | None, quick: bool = False) -> Pat
     candidates = [
         MODEL_DIR / f"{prefix}-final.zip",
         *sorted(MODEL_DIR.glob(f"{prefix}_*_steps.zip"), reverse=True),
+        # Fallback: model wielostrukturowy (multi<N>-*) buduje DOWOLNY schemat,
+        # więc nada się także do struktur, na których nie był trenowany.
+        *sorted(MODEL_DIR.glob("multi*-final.zip"), reverse=True),
+        *sorted(MODEL_DIR.glob("multi*_steps.zip"), reverse=True),
     ]
     for c in candidates:
         if c.exists():
@@ -49,6 +54,7 @@ def run_episode(
     env: MinecraftBuildEnv,
     episode: int,
     deterministic: bool = True,
+    delay: float = 0.0,
 ) -> tuple[float, int, float]:
     obs, _ = env.reset()
     total_reward = 0.0
@@ -57,6 +63,8 @@ def run_episode(
     while True:
         action, _ = model.predict(obs, deterministic=deterministic)
         obs, reward, terminated, truncated, info = env.step(action)
+        if delay > 0.0:
+            time.sleep(delay)
         total_reward += reward
         step         += 1
 
@@ -89,7 +97,9 @@ def run_episode(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run trained Minecraft Auto-Builder agent")
-    parser.add_argument("structure",    nargs="?", default=DEFAULT_STRUCTURE)
+    parser.add_argument("structure",    nargs="?", default=DEFAULT_STRUCTURE,
+                        help="Nazwa struktury z datasetu ALBO ścieżka do "
+                             "schematu .csv (kolumny x,y,z,mat)")
     parser.add_argument("--model",      type=str,  default=None)
     parser.add_argument("--episodes",   type=int,  default=1)
     parser.add_argument("--no-viewer",  action="store_true")
@@ -97,26 +107,28 @@ def main() -> None:
     parser.add_argument("--quick",      action="store_true",
                         help="Load the quick-debug model (models/quick-*) "
                              "and cap episodes at 500 steps")
+    parser.add_argument("--delay",      type=float, default=0.0,
+                        help="Czas pauzy między krokami w sekundach (np. 0.05)")
     args = parser.parse_args()
 
-    model_path = find_model(args.structure, args.model, quick=args.quick)
+    print("Loading structure...")
+    inv, tgt, name = resolve_structure(args.structure)
+
+    model_path = find_model(name, args.model, quick=args.quick)
     max_ep_steps = QUICK_EP_STEPS if args.quick else MAX_EP_STEPS
 
     print("=" * 60)
     print("  Minecraft Auto-Builder — Inference")
     print("=" * 60)
-    print(f"  structure  : {args.structure}")
+    print(f"  structure  : {name}  ({tgt.total} blocks)")
     print(f"  model      : {model_path}")
     print(f"  episodes   : {args.episodes}")
     print()
 
     clean_craftground_saves()
 
-    print("Loading structure...")
-    inv, tgt = load_structure(args.structure)
-
     env = MinecraftBuildEnv(
-        structure_name=args.structure,
+        structure_name=name,
         target=tgt,
         inventory=inv,
         max_steps=max_ep_steps,
@@ -132,7 +144,7 @@ def main() -> None:
 
     try:
         for ep in range(1, args.episodes + 1):
-            r, s, p, pa = run_episode(model, env, ep, deterministic=deterministic)
+            r, s, p, pa = run_episode(model, env, ep, deterministic=deterministic, delay=args.delay)
             rewards.append(r)
             steps.append(s)
             progresses.append(p)

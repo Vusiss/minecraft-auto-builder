@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+import numpy as np
+
 from builds_dataset import MinecraftBuilds
 from inventory import Inventory, ItemStack
 from item_registry import normalize_block_name
@@ -8,20 +12,56 @@ from reward import StructureTarget, prepare_target
 _MAX_INVENTORY_SLOTS = 36
 _FLAT_WORLD_BASE_Y   = -60
 
+# Jeden współdzielony dataset na proces — MinecraftBuilds() tworzona per
+# wywołanie ładowała 16 MB parquetu od nowa dla każdej struktury w puli.
+_DB: MinecraftBuilds | None = None
+
+
+def _get_db() -> MinecraftBuilds:
+    global _DB
+    if _DB is None:
+        _DB = MinecraftBuilds()
+    return _DB
+
+
+def _build_inventory(
+    merged: dict[str, int], max_slots: int, verbose: bool
+) -> Inventory:
+    sorted_blocks = sorted(merged.items(), key=lambda x: x[1], reverse=True)
+
+    if len(sorted_blocks) > max_slots:
+        if verbose:
+            print(f"  Too many types ({len(sorted_blocks)}), keeping {max_slots} most common.")
+        sorted_blocks = sorted_blocks[:max_slots]
+
+    if verbose:
+        print(f"\n  Inventory ({len(sorted_blocks)} unique types):")
+        for i, (name, qty) in enumerate(sorted_blocks):
+            label = f"hotbar {i}" if i <= 8 else f"inv {i}"
+            print(f"    [{label:>8}] {name:<42}  (×{qty} in build)")
+
+    items = [
+        ItemStack(name, count=64, slot=i)
+        for i, (name, _) in enumerate(sorted_blocks)
+    ]
+    return Inventory(items)
+
 
 def load_structure(
     structure: str,
     base_y: int = _FLAT_WORLD_BASE_Y,
     max_slots: int = _MAX_INVENTORY_SLOTS,
+    verbose: bool = True,
 ) -> tuple[Inventory, StructureTarget]:
-    db = MinecraftBuilds()
+    db = _get_db()
 
     dims   = db.get_dimensions(structure)
     counts = db.get_block_counts(structure)
 
-    print(f"\n  Structure  : {structure}")
-    print(f"  Dimensions : {dims['x_size']} × {dims['y_size']} × {dims['z_size']} blocks")
-    print(f"  Total      : {dims['total_blocks']:,} blocks, {len(counts)} raw types")
+    if verbose:
+        print(f"\n  Structure  : {structure}")
+        print(f"  Dimensions : {dims['x_size']} × {dims['y_size']} × {dims['z_size']} blocks")
+        print(f"  Total      : {dims['total_blocks']:,} blocks, {len(counts)} raw types")
 
     merged: dict[str, int] = {}
     skipped = 0
@@ -32,34 +72,146 @@ def load_structure(
             continue
         merged[clean] = merged.get(clean, 0) + int(row["count"])
 
-    if skipped:
+    if skipped and verbose:
         print(f"  Skipped {skipped} corrupted entries.")
 
-    sorted_blocks = sorted(merged.items(), key=lambda x: x[1], reverse=True)
-
-    if len(sorted_blocks) > max_slots:
-        print(f"  Too many types ({len(sorted_blocks)}), keeping {max_slots} most common.")
-        sorted_blocks = sorted_blocks[:max_slots]
-
-    print(f"\n  Inventory ({len(sorted_blocks)} unique types):")
-    items = []
-    for i, (name, qty) in enumerate(sorted_blocks):
-        label = f"hotbar {i}" if i <= 8 else f"inv {i}"
-        print(f"    [{label:>8}] {name:<42}  (×{qty} in build)")
-        items.append(ItemStack(name, count=64, slot=i))
-
-    inv = Inventory(items)
+    inv = _build_inventory(merged, max_slots, verbose)
 
     df  = db.get_flat_world_table(structure, base_y=base_y)
     tgt = prepare_target(df)
-    print(
-        f"\n  Target     : {tgt.total} blocks  "
-        f"bbox x={tgt.x_min}..{tgt.x_max}  "
-        f"y={tgt.y_min}..{tgt.y_max}  "
-        f"z={tgt.z_min}..{tgt.z_max}"
-    )
+    if verbose:
+        print(
+            f"\n  Target     : {tgt.total} blocks  "
+            f"bbox x={tgt.x_min}..{tgt.x_max}  "
+            f"y={tgt.y_min}..{tgt.y_max}  "
+            f"z={tgt.z_min}..{tgt.z_max}"
+        )
 
     return inv, tgt
+
+
+def load_structure_from_file(
+    path: str | Path,
+    base_y: int = _FLAT_WORLD_BASE_Y,
+    max_slots: int = _MAX_INVENTORY_SLOTS,
+    verbose: bool = True,
+) -> tuple[Inventory, StructureTarget]:
+    """Ładuje DOWOLNY schemat z pliku CSV o kolumnach x,y,z,mat (format jak
+    w datasecie; mat = nazwa bloku, np. „minecraft:stone" albo „Stone").
+    Współrzędne są normalizowane do origin świata jak get_flat_world_table."""
+    import pandas as pd
+
+    p = Path(path)
+    df = pd.read_csv(p)
+    missing = {"x", "y", "z", "mat"} - set(df.columns)
+    if missing:
+        raise ValueError(
+            f"Schemat {p}: brak kolumn {sorted(missing)} (wymagane: x,y,z,mat)"
+        )
+    if len(df) == 0:
+        raise ValueError(f"Schemat {p} jest pusty")
+
+    df = df.copy()
+    df["y"] = df["y"].astype(int) + (base_y - int(df["y"].min()))
+    df["x"] = df["x"].astype(int) - int(df["x"].min())
+    df["z"] = df["z"].astype(int) - int(df["z"].min())
+
+    tgt = prepare_target(df[["x", "y", "z", "mat"]])
+
+    merged: dict[str, int] = {}
+    for mat, count in df["mat"].astype(str).value_counts().items():
+        clean = normalize_block_name(mat)
+        if clean:
+            merged[clean] = merged.get(clean, 0) + int(count)
+    inv = _build_inventory(merged or {"minecraft:stone": tgt.total}, max_slots, verbose)
+
+    if verbose:
+        print(
+            f"\n  Schemat    : {p}  ({tgt.total} blocks)  "
+            f"bbox x={tgt.x_min}..{tgt.x_max}  "
+            f"y={tgt.y_min}..{tgt.y_max}  "
+            f"z={tgt.z_min}..{tgt.z_max}"
+        )
+    return inv, tgt
+
+
+def resolve_structure(
+    spec: str, verbose: bool = True
+) -> tuple[Inventory, StructureTarget, str]:
+    """Nazwa struktury z datasetu ALBO ścieżka do pliku .csv ze schematem.
+    Zwraca (inventory, target, nazwa_wyświetlana)."""
+    p = Path(spec)
+    if spec.endswith(".csv") or p.is_file():
+        inv, tgt = load_structure_from_file(spec, verbose=verbose)
+        return inv, tgt, p.stem
+    inv, tgt = load_structure(spec, verbose=verbose)
+    return inv, tgt, spec
+
+
+def _unique_block_types(mats) -> int:
+    """Liczba RÓŻNYCH typów bloków po normalizacji = liczba slotów ekwipunku
+    (patrz _build_inventory). ≤9 ⇒ wszystko mieści się w hotbarze (sloty 0-8)."""
+    return len({n for n in (normalize_block_name(str(m)) for m in mats) if n})
+
+
+def select_structure_pool(
+    n: int = 24,
+    *,
+    min_blocks: int = 20,
+    max_blocks: int = 200,
+    max_footprint: int = 20,
+    max_layers: int = 10,
+    max_block_types: int = 9,
+    seed: int = 0,
+) -> list[str]:
+    """Deterministyczny (seed) dobór puli treningowej z datasetu: budowle na
+    tyle małe, by dało się je ukończyć w epizodzie ~1000 kroków i przygotować
+    jedną komendą fill, a na tyle różne, by polityka generalizowała. Filtr
+    max_block_types=9 gwarantuje, że KAŻDA struktura w puli używa tylu typów
+    bloków, ile mieści hotbar (sloty 0-8) — bez przepełnienia ekwipunku."""
+    df = _get_db()._data
+    g = df.groupby("structure").agg(
+        x_min=("x", "min"), x_max=("x", "max"),
+        y_min=("y", "min"), y_max=("y", "max"),
+        z_min=("z", "min"), z_max=("z", "max"),
+        total=("x", "size"),
+    )
+    xs = g["x_max"] - g["x_min"] + 1
+    ys = g["y_max"] - g["y_min"] + 1
+    zs = g["z_max"] - g["z_min"] + 1
+    ok = g[
+        (g["total"] >= min_blocks) & (g["total"] <= max_blocks)
+        & (xs <= max_footprint) & (zs <= max_footprint)
+        & (ys <= max_layers)
+        & (xs * (ys + 1) * zs <= 32_768)
+    ]
+    candidates = set(ok.index)
+    if not candidates:
+        raise ValueError("Żadna struktura w datasecie nie spełnia filtrów rozmiaru")
+
+    # Filtr liczby typów bloków liczony TYLKO dla kandydatów po rozmiarze
+    # (normalizacja całego datasetu byłaby droga). nunique na surowych mat
+    # zawęża wstępnie (normalizacja może tylko scalać typy, nigdy dodawać).
+    sub = df[df["structure"].isin(candidates)]
+    raw_types = sub.groupby("structure")["mat"].nunique()
+    # Dokładne sprawdzenie po normalizacji dla tych z raw nunique > limit.
+    names = []
+    mats_by_struct = sub.groupby("structure")["mat"].unique()
+    for s in candidates:
+        if raw_types[s] <= max_block_types:
+            names.append(s)                       # już na pewno ≤ limit
+        elif _unique_block_types(mats_by_struct[s]) <= max_block_types:
+            names.append(s)                       # normalizacja scaliła do ≤ limit
+    names.sort()
+    if not names:
+        raise ValueError(
+            f"Żadna struktura nie spełnia filtrów (w tym ≤{max_block_types} typów bloków)"
+        )
+    if len(names) > n:
+        rng = np.random.default_rng(seed)
+        pick = rng.choice(len(names), size=n, replace=False)
+        names = [names[i] for i in sorted(pick)]
+    return names
 
 
 def _craftground_env_path() -> str | None:

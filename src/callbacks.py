@@ -73,6 +73,11 @@ class EpisodeStatsCallback(BaseCallback):
             self.logger.record_mean("episode/progress", progress)
             self.logger.record_mean("episode/placed",   float(placed))
             self.logger.record_mean("episode/steps",    float(ep_steps))
+            # Przy puli wielostrukturowej: postęp per budowla pokazuje, czy
+            # polityka generalizuje, czy uczy się tylko najłatwiejszych.
+            structure = info.get("structure")
+            if structure:
+                self.logger.record_mean(f"progress_by_structure/{structure}", progress)
 
             n = len(self._ep_rewards)
             if n % 10 == 0:

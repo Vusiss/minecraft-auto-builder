@@ -13,17 +13,23 @@ from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecNorm
 
 from callbacks import EpisodeStatsCallback, VecNormalizeCheckpointCallback
 from gym_wrapper import MinecraftBuildEnv
-from utils import clean_build_caches, clean_craftground_saves, load_structure
+from utils import (
+    clean_build_caches,
+    clean_craftground_saves,
+    resolve_structure,
+    select_structure_pool,
+)
 
 
-DEFAULT_STRUCTURE = "feudal-japan-gate-torii"
-TOTAL_STEPS       = 500_000
+POOL_SIZE         = 24     # rozmiar automatycznej puli, gdy nie podano struktur
+                           # (każda struktura ≤9 typów bloków — mieści się w hotbarze)
+TOTAL_STEPS       = 2000_000
 SAVE_FREQ         = 50_000
 # 1000 zamiast 10 000: przy 10k-krokowych epizodach pełny run 500k dawał
 # ~50 epizodów łącznie (≈12 spawnów na env) — głód różnorodności doświadczeń.
 # Kompetentna polityka potrzebuje ~30-80 kroków/blok, więc 1000 starcza na
 # całą strukturę, a resetów (nowych konfiguracji spawnu) jest 10× więcej.
-MAX_EP_STEPS      = 1_000
+MAX_EP_STEPS      = 2_000
 N_ENVS            = 4      # parallel Minecraft instances; each uses PORT+i
 PORT              = 8025
 LOG_DIR           = Path("logs")
@@ -64,32 +70,39 @@ QUICK_PROFILE = dict(
 )
 
 
+# Pula: lista (nazwa, target, inventory). Ładowana RAZ w procesie głównym —
+# fork dzieli ją ze środowiskami potomnymi (bez ponownego czytania parquetu).
+Pool = list[tuple[str, object, object]]
+
+
 def make_single_env(
-    structure: str, port: int, env_idx: int,
+    pool: Pool, label: str, port: int, env_idx: int,
     max_ep_steps: int = MAX_EP_STEPS,
     log_suffix: str = "",
 ) -> Monitor:
-    inv, tgt = load_structure(structure)
     env = MinecraftBuildEnv(
-        structure_name=structure,
-        target=tgt,
-        inventory=inv,
+        structures=[(name, tgt) for name, tgt, _ in pool],
+        inventory=pool[0][2],
         max_steps=max_ep_steps,
         port=port,
     )
-    tag = f"{structure}_{log_suffix}_{env_idx}" if log_suffix else f"{structure}_{env_idx}"
-    return Monitor(env, str(LOG_DIR / tag))
+    tag = f"{label}_{log_suffix}_{env_idx}" if log_suffix else f"{label}_{env_idx}"
+    # info_keywords: per-epizodowa struktura i postęp lądują w monitor.csv —
+    # bez tego nie widać, KTÓRE budowle z puli zawodzą.
+    return Monitor(env, str(LOG_DIR / tag),
+                   info_keywords=("structure", "placed", "total"))
 
 
 def make_vec_env(
-    structure: str,
+    pool: Pool,
+    label: str,
     n_envs: int = N_ENVS,
     vecnorm_path: Path | None = None,
     max_ep_steps: int = MAX_EP_STEPS,
     log_suffix: str = "",
 ) -> VecNormalize:
     fns = [
-        (lambda i: lambda: make_single_env(structure, PORT + i, i, max_ep_steps, log_suffix))(i)
+        (lambda i: lambda: make_single_env(pool, label, PORT + i, i, max_ep_steps, log_suffix))(i)
         for i in range(n_envs)
     ]
     vec = DummyVecEnv(fns) if n_envs == 1 else SubprocVecEnv(fns, start_method="fork")
@@ -109,7 +122,14 @@ def make_vec_env(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train PPO on Minecraft Auto-Builder")
-    parser.add_argument("structure",      nargs="?", default=DEFAULT_STRUCTURE)
+    parser.add_argument("structures",     nargs="*",
+                        help="Nazwy struktur z datasetu i/lub ścieżki do schematów "
+                             ".csv (x,y,z,mat). Puste = automatyczna pula "
+                             f"{POOL_SIZE} małych budowli (--pool zmienia rozmiar)")
+    parser.add_argument("--pool",         type=int,  default=None,
+                        help=f"Rozmiar automatycznej puli, gdy nie podano struktur "
+                             f"(domyślnie {POOL_SIZE}; w --quick 4 — mniej szumu "
+                             f"wielozadaniowego w krótkim runie)")
     parser.add_argument("--steps",        type=int,  default=None,
                         help="Override total training steps")
     parser.add_argument("--n-envs",       type=int,  default=None,
@@ -122,6 +142,16 @@ def main() -> None:
                         help="Short debug run (~15 k steps, 1 env, short episodes) "
                              "to spot trends and bugs without waiting for full training")
     args = parser.parse_args()
+
+    # Pula treningowa: jawne nazwy/pliki .csv albo automatyczny dobór małych
+    # budowli z datasetu. Ładowana raz, współdzielona przez wszystkie envy.
+    pool_size = args.pool or (4 if args.quick else POOL_SIZE)
+    specs = args.structures or select_structure_pool(pool_size)
+    pool: Pool = []
+    for spec in specs:
+        inv, tgt, name = resolve_structure(spec, verbose=False)
+        pool.append((name, tgt, inv))
+    label = pool[0][0] if len(pool) == 1 else f"multi{len(pool)}"
 
     # Resolve effective hyperparameters (--quick sets defaults, explicit flags override).
     if args.quick:
@@ -140,7 +170,7 @@ def main() -> None:
         save_freq   = SAVE_FREQ
         ppo_kwargs  = PPO_KWARGS
         log_suffix  = ""
-        model_prefix= args.structure
+        model_prefix= label
 
     LOG_DIR.mkdir(exist_ok=True)
     MODEL_DIR.mkdir(exist_ok=True)
@@ -151,7 +181,11 @@ def main() -> None:
     else:
         print("  Minecraft Auto-Builder — Training")
     print("=" * 60)
-    print(f"  structure   : {args.structure}")
+    print(f"  pool        : {len(pool)} structure(s)")
+    for name, tgt, _ in pool:
+        print(f"    - {name:<40} {tgt.total:>4} blocks  "
+              f"({tgt.x_max - tgt.x_min + 1}×{tgt.y_max - tgt.y_min + 1}"
+              f"×{tgt.z_max - tgt.z_min + 1})")
     print(f"  steps       : {total_steps:,}")
     print(f"  n_envs      : {n_envs}  (ports {PORT}–{PORT + n_envs - 1})")
     print(f"  max_ep_steps: {max_ep_steps:,}")
@@ -174,14 +208,15 @@ def main() -> None:
         MODEL_DIR / vecnorm_filename
     )
     env = make_vec_env(
-        args.structure,
+        pool,
+        label,
         n_envs=n_envs,
         vecnorm_path=vecnorm_path if args.resume else None,
         max_ep_steps=max_ep_steps,
         log_suffix=log_suffix,
     )
 
-    tb_log_name = f"{args.structure}-{log_suffix}" if log_suffix else args.structure
+    tb_log_name = f"{label}-{log_suffix}" if log_suffix else label
 
     if args.resume:
         print(f"Resuming from: {args.resume}")

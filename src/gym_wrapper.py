@@ -51,14 +51,24 @@ MOVE_DEADZONE = 0.3  # martwa strefa akcji ruchu (mniej drgań start/stop)
 HOR_GUARD_INNER = 1.0
 HOR_GUARD_OUTER = 2.5
 
-# Pas wysokości lotu (budowanie z góry; brak akcji pionowej → brak odlatywania).
-ALT_FLOOR_MARGIN = 1   # podłoga = y_max + 1
-ALT_CEIL_MARGIN  = 3   # sufit  = y_max + 3 (twardy clamp)
+# Pas wysokości lotu — DYNAMICZNY: zakotwiczony na warstwie BIEŻĄCEGO celu,
+# nie na szczycie struktury. Budowa idzie od dołu, więc nad bieżącą warstwą
+# jest jeszcze powietrze i agent wspina się clamp-em wraz z postępem budowy.
+# Dystans do celu pozostaje ~stały (pion 2.1-4.1 m) niezależnie od wysokości
+# budowli, więc dowolnie wysoki schemat jest wykonalny — przy pasie nad y_max
+# struktury wyższe niż 2-3 warstwy miały dolne warstwy poza zasięgiem.
+ALT_FLOOR_MARGIN = 1   # podłoga = y_celu + 1
+ALT_CEIL_MARGIN  = 3   # sufit  = y_celu + 3 (twardy clamp)
 
 # Dystans eye → środek bloku docelowego.
 DMIN = 1.5    # spec: nie podchodzić bliżej niż 1.5
-DMAX = 10.0   # próg in_range w obserwacji (setblock nie ma limitu zasięgu)
+DMAX = 6.0    # zasięg budowania; bez bramki zasięgu agent „snajpiłby" bloki
+              # ze spawnu (stożek 22° z 8 m to ±3 m luzu) i nie uczył nawigacji
 BUILD_AIM_TOL_DEG = 22.0   # maks. błąd kąta do ściany wsparcia, by budowa się powiodła
+
+# Limit objętości komendy fill (vanilla): większe schematy nie dadzą się
+# przygotować jednym fill-em przy resecie świata.
+FILL_CMD_LIMIT = 32_768
 
 # Nagrody / kary. Shaping (podejście + celowanie) to jeden potencjał stanu
 # (patrz _phi) — bez absolutnych kar za stan i bez kar za „złe naciśnięcia"
@@ -69,13 +79,33 @@ R_APPROACH   =  0.6    # waga członu podejścia w potencjale (phi_app ∈ (0,1]
 PHI_AIM      =  0.75   # waga członu celowania w potencjale (1 − ang_err/180)
 P_TIME       = -0.005
 P_FLEW_AWAY  = -20.0
+P_STUCK      = -1.0    # kara w kroku uznania zacięcia (uczy: nie marudź na celu)
 FLEE_DIST    = 35.0
+
+# Detekcja zacięcia: cel niestawialny w STUCK_BUDGET krokach jest odkładany na
+# koniec kolejki (retry, gdy dobudują się sąsiedzi); po MAX_RETRIES porzucany.
+# To gwarantuje POSTĘP nawet na nieznanej strukturze: sekwencyjna budowa nigdy
+# nie wisi w nieskończoność na jednym celu, a deterministyczna polityka w cyklu
+# granicznym dostaje INNY cel (inną obserwację) i wychodzi z zapętlenia.
+STUCK_BUDGET = 120
+MAX_RETRIES  = 2
 
 SPAWN_MIN_R = 4.0
 SPAWN_MAX_R = 8.0    # curriculum-lite: krótkie podejścia na start (docelowo 18)
 
-# Sąsiedzi do szukania wsparcia (NAJPIERW pod spodem — naturalne stawianie na wierzchu).
+# Sąsiedzi do szukania wsparcia. NAJPIERW 6 ortogonalnych (pod spodem na
+# początku — naturalne stawianie na wierzchu), POTEM 20 po skosie. Stawianie
+# jest syntetyczne (setblock), więc wsparcie nie musi być fizyczne — służy
+# tylko wyznaczeniu punktu celowania. Bez skosów bloki łączone tylko po
+# przekątnej (gałęzie drzew, kształty organiczne) były NIESTAWIALNE i blokowały
+# całą budowę (np. fantasy-small-pink-tree-2 utykało na 70%).
 NEIGHBORS = ((0, -1, 0), (0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1))
+NEIGHBORS_DIAG = tuple(
+    (dx, dy, dz)
+    for dy in (-1, 0, 1) for dx in (-1, 0, 1) for dz in (-1, 0, 1)
+    if (dx, dy, dz) != (0, 0, 0) and (dx, dy, dz) not in NEIGHBORS
+)
+SUPPORT_SEARCH = NEIGHBORS + NEIGHBORS_DIAG
 
 # Obserwacja (OBS_DIM). Nawigacja (to_fwd/to_side) jest ODDZIELONA od celowania
 # (yaw/pitch): agent dochodzi nad cel ruchem w układzie ciała, a kamerą tylko
@@ -87,14 +117,19 @@ NEIGHBORS = ((0, -1, 0), (0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)
 #   [4] to_side       — kierunek do celu w osi „bok" agenta (∈[-1,1]); do nawigacji
 #   [5] dist_n        — dystans 3D eye→cel / DIST_SCALE
 #   [6] dy_n          — (aim_point.y − eye.y) / POS_SCALE
-#   [7] aim_ready     — 1 gdy mały błąd kąta (auto-build stawia blok przez setblock)
+#   [7] aim_ready     — 1 gdy w zasięgu (d ≤ DMAX) i mały błąd kąta (auto-build stawia blok)
 #   [8] in_range      — 1 gdy d ≤ DMAX
 #   [9] too_close     — 1 gdy d < DMIN
 #   [10] v_fwd        — prędkość w osi „przód" agenta / VEL_SCALE
 #   [11] v_side       — prędkość w osi „bok" agenta / VEL_SCALE
 #   [12] progress     — postawione / total
 #   [13] hor_dist_n   — dystans poziomy eye→cel / DIST_SCALE
-OBS_DIM = 14
+#   [14] stuck_frac   — kroki na bieżącym celu / STUCK_BUDGET (∈[0,1]); rośnie,
+#                       gdy nie udaje się postawić celu → SYGNAŁ ZACIĘCIA, dzięki
+#                       któremu polityka może rozpoznać zapętlenie i zmienić
+#                       zachowanie (cofnąć się, podejść inaczej), zamiast trwać
+#                       w cyklu granicznym (obserwacja inaczej jest bezpamięciowa)
+OBS_DIM = 15
 
 
 class MinecraftBuildEnv(gym.Env):
@@ -102,18 +137,39 @@ class MinecraftBuildEnv(gym.Env):
 
     def __init__(
         self,
-        structure_name: str,
-        target: StructureTarget,
-        inventory,
+        structure_name: str | None = None,
+        target: StructureTarget | None = None,
+        inventory=None,
         max_steps: int = 10_000,
         port: int = 8025,
         viewer: bool = False,
         render_mode: str | None = None,
+        structures: list[tuple[str, StructureTarget]] | None = None,
     ) -> None:
+        """Pojedyncza struktura: (structure_name, target). Trening wielostrukturowy:
+        structures=[(nazwa, target), ...] — każdy epizod losuje strukturę z puli,
+        więc polityka uczy się relacji względem CELU, nie konkretnej budowli."""
         super().__init__()
 
-        self.structure_name = structure_name
-        self.target         = target
+        if structures is None:
+            assert structure_name is not None and target is not None, \
+                "Podaj (structure_name, target) albo structures=[...]"
+            structures = [(structure_name, target)]
+        assert len(structures) > 0, "Pusta pula struktur"
+        self._pool = list(structures)
+
+        for name, tgt in self._pool:
+            vol = ((tgt.x_max - tgt.x_min + 1)
+                   * (tgt.y_max - tgt.y_min + 2)      # + warstwa scaffoldu
+                   * (tgt.z_max - tgt.z_min + 1))
+            if vol > FILL_CMD_LIMIT:
+                raise ValueError(
+                    f"Schemat '{name}' za duży dla resetu świata: objętość fill "
+                    f"{vol} > {FILL_CMD_LIMIT} bloków."
+                )
+
+        # Bieżąca struktura epizodu (przełączana w reset()).
+        self.structure_name, self.target = self._pool[0]
         self.inventory      = inventory
         self.max_steps      = max_steps
         self.render_mode    = render_mode
@@ -135,6 +191,15 @@ class MinecraftBuildEnv(gym.Env):
         self._prev_obs = None
         self._last_pov: np.ndarray = np.zeros((180, 320, 3), dtype=np.uint8)
         self._prev_phi: float = 0.0
+        # Detekcja zacięcia (patrz STUCK_BUDGET): licznik kroków na bieżącym
+        # celu, liczniki ponowień i zbiór celów porzuconych.
+        self._steps_on_target: int = 0
+        self._retries: dict[tuple[int, int, int], int] = {}
+        self._skipped: set[tuple[int, int, int]] = set()
+        # Struktura, której bloki mogą stać w świecie z poprzedniego epizodu —
+        # przy zmianie struktury jej obszar trzeba wyczyścić (inaczej resztki
+        # wyższej budowli kolidowałyby z pasem lotu nad niższą).
+        self._world_dirty_tgt: StructureTarget | None = None
 
     # ---------------------------------------------------------------- reset --
     def reset(
@@ -157,10 +222,15 @@ class MinecraftBuildEnv(gym.Env):
         else:
             mc_obs = self._mc_env.reset()
 
+        # Losowanie struktury epizodu z puli (trening wielostrukturowy).
+        if len(self._pool) > 1:
+            idx = int(self.np_random.integers(len(self._pool)))
+        else:
+            idx = 0
+        self.structure_name, self.target = self._pool[idx]
         tgt = self.target
         cx = (tgt.x_min + tgt.x_max) / 2.0
         cz = (tgt.z_min + tgt.z_max) / 2.0
-        scaffold_y = tgt.y_min - 1
 
         # Kolejność budowy PRZED spawnem: kamera startuje wycelowana w punkt
         # celowania pierwszego bloku. Yaw jest potem zablokowany (spawn to
@@ -170,15 +240,19 @@ class MinecraftBuildEnv(gym.Env):
         self._target_idx  = 0
         self._placed      = set()
         self._step_count  = 0
+        self._steps_on_target = 0
+        self._retries     = {}
+        self._skipped     = set()
+
+        T0 = self._build_order[0]
 
         angle   = float(self.np_random.uniform(0.0, 2.0 * math.pi))
         radius  = float(self.np_random.uniform(SPAWN_MIN_R, SPAWN_MAX_R))
         spawn_x = cx + radius * math.cos(angle)
         spawn_z = cz + radius * math.sin(angle)
-        spawn_y = float(tgt.y_max) + ALT_FLOOR_MARGIN   # podłoga pasa lotu
+        spawn_y = float(T0[1]) + ALT_FLOOR_MARGIN   # podłoga pasa nad pierwszym celem
 
-        T0 = self._build_order[0]
-        S0 = self._support_of(T0)                       # scaffold pod pierwszym blokiem
+        S0 = self._support_of(T0)                   # scaffold pod pierwszym blokiem
         if S0 is not None:
             d0   = (T0[0] - S0[0], T0[1] - S0[1], T0[2] - S0[2])
             aim0 = (S0[0] + 0.5 + 0.5 * d0[0],
@@ -192,16 +266,13 @@ class MinecraftBuildEnv(gym.Env):
         spawn_pitch = float(np.clip(
             math.degrees(math.atan2(eye_y - aim0[1], max(hor0, 1e-6))), 0.0, 60.0))
 
-        self._mc_env.add_commands([
-            # Odtwórz świat po poprzednim epizodzie: wypełnij słup kamieniem,
-            (f"fill {tgt.x_min} {scaffold_y} {tgt.z_min} "
-             f"{tgt.x_max} {tgt.y_max} {tgt.z_max} minecraft:stone"),
-            # następnie wyczyść obszar budowy (scaffold na scaffold_y zostaje).
-            (f"fill {tgt.x_min} {tgt.y_min} {tgt.z_min} "
-             f"{tgt.x_max} {tgt.y_max} {tgt.z_max} minecraft:air"),
+        cmds = self._world_reset_commands(self._world_dirty_tgt, tgt)
+        cmds.append(
             f"tp @p {spawn_x:.1f} {spawn_y:.1f} {spawn_z:.1f} "
-            f"{spawn_yaw:.1f} {spawn_pitch:.1f}",
-        ])
+            f"{spawn_yaw:.1f} {spawn_pitch:.1f}"
+        )
+        self._mc_env.add_commands(cmds)
+        self._world_dirty_tgt = tgt
         # Dwa no-op ticki: pierwszy wysyła komendy, drugi gwarantuje obserwację
         # już PO teleporcie — baza potencjału liczona z pozycji sprzed tp
         # dawałaby fałszywy skok shapingowy w pierwszym kroku epizodu.
@@ -230,6 +301,7 @@ class MinecraftBuildEnv(gym.Env):
         reward = P_TIME
 
         built_now = False
+        target_switched = False
         if not g["done"]:
             # Shaping: różnica JEDNEGO potencjału (podejście + celowanie).
             # Różnica potencjału nie zmienia optymalnej polityki — cykle dają
@@ -249,9 +321,18 @@ class MinecraftBuildEnv(gym.Env):
                 self._mc_env.add_commands([f"setblock {T[0]} {T[1]} {T[2]} {mat}"])
                 self._placed.add(T)
                 self._target_idx += 1
+                self._steps_on_target = 0
                 reward += R_BUILD
                 info["build"] = R_BUILD
                 built_now = True
+            else:
+                # DETEKCJA ZACIĘCIA: zbyt długo bez postawienia bieżącego celu.
+                self._steps_on_target += 1
+                if self._steps_on_target >= STUCK_BUDGET:
+                    self._recover_from_stuck(g["T"], info)
+                    reward += P_STUCK
+                    self._steps_on_target = 0
+                    target_switched = True
 
         self._step_count += 1
         self._prev_obs = mc_obs
@@ -260,15 +341,19 @@ class MinecraftBuildEnv(gym.Env):
         # Geometria PO ewentualnym przejściu do kolejnego celu (dla obserwacji
         # i resetu bazy potencjału — bez tego nowy cel dałby fałszywy skok).
         g_final = self._aim_geometry(mc_obs)
-        if built_now:
+        if built_now or target_switched:
             self._prev_phi = self._phi(g_final)
 
-        completed = self._target_idx >= self.target.total
+        # Ukończone = przerobiona cała (rozszerzana o ponowienia) kolejka celów.
+        completed = self._target_idx >= len(self._build_order)
         if completed:
             reward += R_COMPLETION
             info["completion"] = R_COMPLETION
 
-        # Strażnik wysokości / ucieczki.
+        # Strażnik wysokości / ucieczki. Warunek pionowy względem SZCZYTU
+        # struktury, nie kotwicy pasa — przy zeskoku build orderu na niższą
+        # warstwę kotwica spada zanim clamp ściągnie agenta i warunek względem
+        # kotwicy karałby -20 za poprawne postawienie bloku.
         self._clamp_altitude(mc_obs)
         flew_away = (
             mc_obs.position.y > self.target.y_max + ALT_CEIL_MARGIN + 3
@@ -281,10 +366,15 @@ class MinecraftBuildEnv(gym.Env):
         terminated = env_done or completed or flew_away
         truncated  = truncated or (self._step_count >= self.max_steps)
 
-        info["placed"]        = self._target_idx
+        # placed/progress liczone z FAKTYCZNIE postawionych bloków (nie z
+        # _target_idx, który rośnie też przy odłożeniu/porzuceniu celu).
+        placed_n = len(self._placed)
+        info["placed"]        = placed_n
         info["total"]         = self.target.total
-        info["progress"]      = self._target_idx / max(self.target.total, 1)
+        info["progress"]      = placed_n / max(self.target.total, 1)
+        info["skipped"]       = len(self._skipped)
         info["aim_on_target"] = 0.0 if g["done"] else (1.0 if g["aim_ready"] else 0.0)
+        info["structure"]     = self.structure_name
 
         return self._build_obs(mc_obs, g_final), reward, terminated, truncated, info
 
@@ -315,6 +405,38 @@ class MinecraftBuildEnv(gym.Env):
             verbose=False,
         )
 
+    def _world_reset_commands(
+        self, prev_tgt: StructureTarget | None, tgt: StructureTarget
+    ) -> list[str]:
+        """Komendy odtwarzające świat na start epizodu (czysta funkcja — bez
+        efektów ubocznych, testowalna bez Minecrafta). Przy zmianie struktury
+        najpierw sprząta obszar poprzedniej (resztki wyższej budowli kolidowałyby
+        z pasem lotu), potem przygotowuje scaffold i pusty plac pod bieżącą."""
+        cmds: list[str] = []
+        if prev_tgt is not None and prev_tgt is not tgt:
+            cmds.append(
+                f"fill {prev_tgt.x_min} {prev_tgt.y_min} {prev_tgt.z_min} "
+                f"{prev_tgt.x_max} {prev_tgt.y_max} {prev_tgt.z_max} minecraft:air"
+            )
+            # Scaffold poprzedniej budowli wraca do naturalnej trawy superflat.
+            cmds.append(
+                f"fill {prev_tgt.x_min} {prev_tgt.y_min - 1} {prev_tgt.z_min} "
+                f"{prev_tgt.x_max} {prev_tgt.y_min - 1} {prev_tgt.z_max} "
+                f"minecraft:grass_block"
+            )
+        scaffold_y = tgt.y_min - 1
+        cmds.append(
+            # Odtwórz słup kamieniem (scaffold + ewentualne ubytki), ...
+            f"fill {tgt.x_min} {scaffold_y} {tgt.z_min} "
+            f"{tgt.x_max} {tgt.y_max} {tgt.z_max} minecraft:stone"
+        )
+        cmds.append(
+            # ... następnie wyczyść plac budowy (scaffold na scaffold_y zostaje).
+            f"fill {tgt.x_min} {tgt.y_min} {tgt.z_min} "
+            f"{tgt.x_max} {tgt.y_max} {tgt.z_max} minecraft:air"
+        )
+        return cmds
+
     def _decode(self, a: np.ndarray) -> dict:
         from craftground.environment.action_space import no_op_v2
         mc = no_op_v2()
@@ -341,11 +463,28 @@ class MinecraftBuildEnv(gym.Env):
                 tgt.z_min <= c[2] <= tgt.z_max)
 
     def _support_of(self, T: tuple[int, int, int]) -> tuple[int, int, int] | None:
-        for dx, dy, dz in NEIGHBORS:           # najpierw pod spodem
+        # Ortogonalne najpierw (lepszy punkt celowania — ściana), potem skosy.
+        for dx, dy, dz in SUPPORT_SEARCH:
             c = (T[0] + dx, T[1] + dy, T[2] + dz)
             if self._is_occupied(c):
                 return c
-        return None
+        return None                            # blok latający → celujemy w środek
+
+    def _recover_from_stuck(self, T: tuple[int, int, int], info: dict) -> None:
+        """Reakcja na zacięcie: przejdź dalej, by budowa nie wisiała na jednym
+        celu. Pierwsze MAX_RETRIES razy ODŁÓŻ cel na koniec kolejki (gdy dobudują
+        się sąsiedzi, będzie łatwiejszy/wykonalny); potem PORZUĆ. Zawsze
+        przesuwamy _target_idx → następny krok dostaje INNY cel (inną
+        obserwację), więc deterministyczna polityka wychodzi z cyklu."""
+        r = self._retries.get(T, 0)
+        if r < MAX_RETRIES:
+            self._retries[T] = r + 1
+            self._build_order.append(T)        # retry później
+            info["requeue"] = 1.0
+        else:
+            self._skipped.add(T)               # nieosiągalny — porzuć
+            info["skip"] = 1.0
+        self._target_idx += 1
 
     def _aim_geometry(self, obs) -> dict:
         """Liczy geometrię względem BIEŻĄCEGO celu: dystans, błędy kąta, gotowość
@@ -388,8 +527,13 @@ class MinecraftBuildEnv(gym.Env):
         # Gotowość budowy z CZYSTEJ geometrii: w zasięgu + mały błąd kąta do ściany
         # wsparcia. Nie zależymy od raycastu (jego zasięg bywa < dystans do dna),
         # a obszar budowy jest pusty, więc linia wzroku do wsparcia jest czysta.
+        # Bramka d ≤ DMAX jest konieczna: bez niej stożek 22° z dystansu spawnu
+        # pozwala stawiać bloki seriami bez podchodzenia (zero nauki nawigacji).
+        # aim_ready NIE wymaga już wsparcia: punkt celowania jest zawsze
+        # zdefiniowany (ściana wsparcia albo środek bloku latającego), więc
+        # każdy cel jest stawialny przy poprawnym kącie i zasięgu.
         in_range  = d <= DMAX
-        aim_ready = (S is not None and ang_err < BUILD_AIM_TOL_DEG)
+        aim_ready = (ang_err < BUILD_AIM_TOL_DEG and in_range)
 
         return {
             "done": False, "T": T, "S": S, "eye": eye, "Tc": Tc,
@@ -445,16 +589,26 @@ class MinecraftBuildEnv(gym.Env):
             1.0 if g["too_close"] else 0.0,
             v_fwd,
             v_side,
-            self._target_idx / max(self.target.total, 1),
+            len(self._placed) / max(self.target.total, 1),
             g["hor"] / DIST_SCALE,
+            min(self._steps_on_target / STUCK_BUDGET, 1.0),   # sygnał zacięcia
         ], dtype=np.float32)
 
+    def _band_anchor_y(self) -> int:
+        """Kotwica pasa lotu: warstwa BIEŻĄCEGO celu (budowa od dołu ⇒ nad nią
+        jest jeszcze powietrze). Po ukończeniu struktury — jej szczyt."""
+        if self._target_idx < len(self._build_order):
+            return self._build_order[self._target_idx][1]
+        return self.target.y_max
+
     def _clamp_altitude(self, obs) -> None:
-        """Twardo utrzymuje agenta w pasie [y_max+FLOOR, y_max+CEIL] przez tp —
-        gwarancja braku odlatywania i wpadania w strukturę (komenda od następnego
-        ticka)."""
-        floor = self.target.y_max + ALT_FLOOR_MARGIN
-        ceil  = self.target.y_max + ALT_CEIL_MARGIN
+        """Twardo utrzymuje agenta w pasie [kotwica+FLOOR, kotwica+CEIL] przez
+        tp — pas wspina się wraz z budową (kolejne warstwy), więc dystans do
+        celu jest ~stały niezależnie od wysokości struktury (komenda działa od
+        następnego ticka)."""
+        anchor = self._band_anchor_y()
+        floor = anchor + ALT_FLOOR_MARGIN
+        ceil  = anchor + ALT_CEIL_MARGIN
         y = obs.position.y
         if floor <= y <= ceil:
             return
