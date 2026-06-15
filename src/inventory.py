@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import Union
 
@@ -7,21 +8,13 @@ from item_registry import name_to_id
 
 class Slot:
     HOTBAR_0 = 0
-    HOTBAR_1 = 1
-    HOTBAR_2 = 2
-    HOTBAR_3 = 3
-    HOTBAR_4 = 4
-    HOTBAR_5 = 5
-    HOTBAR_6 = 6
-    HOTBAR_7 = 7
-    HOTBAR_8 = 8
-    INV_START  = 9
-    INV_END    = 35
-    BOOTS      = 36
-    LEGGINGS   = 37
+    INV_START = 9
+    INV_END = 35
+    BOOTS = 36
+    LEGGINGS = 37
     CHESTPLATE = 38
-    HELMET     = 39
-    OFFHAND    = 40
+    HELMET = 39
+    OFFHAND = 40
 
 
 @dataclass
@@ -36,10 +29,9 @@ class ItemStack:
         return name_to_id(self.name)
 
     def to_command(self, slot: int) -> str:
-        nbt_part = self.nbt if self.nbt else ""
         return (
             f"item replace entity @p container.{slot} "
-            f"with {self.item_id}{nbt_part} {self.count}"
+            f"with {self.item_id}{self.nbt} {self.count}"
         )
 
     def __repr__(self) -> str:
@@ -58,8 +50,7 @@ class Inventory:
 
         if isinstance(items, dict):
             for slot, item in items.items():
-                stack = self._to_stack(item, default_count)
-                self._stacks.append((int(slot), stack))
+                self._stacks.append((int(slot), self._to_stack(item, default_count)))
         elif isinstance(items, list):
             auto_slot = start_slot
             for item in items:
@@ -83,12 +74,6 @@ class Inventory:
     def commands(self) -> list[str]:
         return [stack.to_command(slot) for slot, stack in self._stacks]
 
-    def reset_options(self, fast_reset: bool = True) -> dict:
-        return {
-            "fast_reset": fast_reset,
-            "extra_commands": self.commands(),
-        }
-
     def apply(self, env) -> None:
         env.add_commands(self.commands())
 
@@ -103,7 +88,7 @@ class Inventory:
     def __repr__(self) -> str:
         lines = [f"Inventory({len(self._stacks)} items):"]
         for slot, stack in sorted(self._stacks):
-            lines.append(f"  [{_slot_label(slot):>12}] {stack.item_id} ×{stack.count}")
+            lines.append(f"  [{_slot_label(slot):>12}] {stack.item_id} x{stack.count}")
         return "\n".join(lines)
 
 
@@ -114,20 +99,3 @@ def _slot_label(slot: int) -> str:
         return f"inv {slot}"
     return {36: "boots", 37: "leggings", 38: "chestplate",
             39: "helmet", 40: "offhand"}.get(slot, str(slot))
-
-
-def clear_inventory(env=None) -> list[str]:
-    cmds = ["/clear @p"]
-    if env is not None:
-        env.add_commands(cmds)
-    return cmds
-
-
-def hotbar(*items, default_count: int = 64) -> Inventory:
-    if len(items) > 9:
-        raise ValueError("Hotbar only has 9 slots (0–8).")
-    return Inventory(list(items), default_count=default_count, start_slot=0)
-
-
-def from_dict(slot_item_map: dict, default_count: int = 64) -> Inventory:
-    return Inventory(slot_item_map, default_count=default_count)

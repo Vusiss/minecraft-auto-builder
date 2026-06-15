@@ -1,76 +1,46 @@
 # utils
 
-Session setup helpers shared by `train.py` and `run.py`.
+`src/utils.py` — structure/inventory loading, training-pool selection, and craftground
+cleanup. Shared by `train.py` and `run.py`. Depends on
+[builds_dataset](builds_dataset.md), [inventory](inventory.md),
+[item_registry](item_registry.md), [reward](reward.md).
 
-**File:** `src/utils.py`  
-**Depends on:** [`builds_dataset`](builds_dataset.md), [`inventory`](inventory.md), [`item_registry`](item_registry.md), [`reward`](reward.md)
+A single `MinecraftBuilds` instance is cached per process (`_get_db`) so the parquet file
+is read once even when many structures are loaded.
 
----
+## `load_structure(structure, base_y=-60, max_slots=36, verbose=True) -> (Inventory, StructureTarget)`
 
-## `load_structure`
+Loads a dataset structure. Normalizes block names, merges duplicates, builds an inventory
+(types sorted by count, hotbar first), and builds a `StructureTarget` from the flat-world
+table. Raises `ValueError` if the name is not found.
 
-```python
-def load_structure(
-    structure: str,
-    base_y: int = -61,
-    max_slots: int = 36,
-) -> tuple[Inventory, StructureTarget]
-```
+## `load_structure_from_file(path, base_y=-60, max_slots=36, verbose=True) -> (Inventory, StructureTarget)`
 
-Loads the player inventory and precomputed reward target for a named structure.
+Same, for an arbitrary CSV schematic with columns `x,y,z,mat`. Coordinates are normalized
+to the world origin (x,z ≥ 0, lowest y → `base_y`). Raises `ValueError` on missing columns
+or an empty file.
 
-| Parameter | Default | Description |
-|---|---|---|
-| `structure` | — | Dataset structure name (e.g. `"dwarven-knife"`) |
-| `base_y` | `-61` | Y coordinate where the lowest block is placed (grass level on superflat) |
-| `max_slots` | `36` | Maximum number of unique block types kept in the inventory (hotbar + main inventory) |
+## `resolve_structure(spec, verbose=True) -> (Inventory, StructureTarget, name)`
 
-### What it does
+Routes a `.csv` path (or any existing file) to `load_structure_from_file`, otherwise treats
+`spec` as a dataset name. Returns the display name as the third element.
 
-1. Queries `MinecraftBuilds` for dimensions and per-block counts.
-2. Normalises every block name with `normalize_block_name` to strip grabcraft state suffixes.
-3. Merges duplicates (e.g. `"Oak Door (Facing East)"` and `"Oak Door (Facing North)"` → `"Oak Door"`).
-4. Sorts types by count descending; truncates to `max_slots` if needed.
-5. Builds an `Inventory` with each type assigned to a consecutive slot (hotbar first, then main inventory).
-6. Calls `get_flat_world_table` to remap coordinates to the flat world and builds a `StructureTarget` with `prepare_target`.
+## `select_structure_pool(n=24, *, min_blocks=20, max_blocks=200, max_footprint=20, max_layers=10, max_block_types=9, seed=0) -> list[str]`
 
-Prints a summary to stdout: structure dimensions, inventory slot assignments, and target bounding box.
+Deterministic training-pool selection. Filters by block count, footprint, layer count,
+`fill` volume, and (after normalization) at most `max_block_types` distinct block types so
+the palette fits in the hotbar. The block-type filter is computed only for the structures
+that already pass the size filters. If more than `n` qualify, a seeded RNG picks `n`.
 
-**Raises:** `ValueError` (from `MinecraftBuilds`) if the structure name is not found.
+## `clean_craftground_saves(env_path=None)`
 
-### Example
+Removes stale `/tmp/minecraftrl_*.sock` files and old world-save directories. Stale sockets
+make every parallel env fall back to the same port, so only one server starts. Auto-detects
+the craftground path when `env_path` is `None`.
 
-```python
-from utils import load_structure
+## `clean_build_caches(env_path=None)`
 
-inv, tgt = load_structure("dwarven-knife")
-# inv  → Inventory ready to inject into the environment
-# tgt  → StructureTarget for compute_reward / is_terminal
-```
-
----
-
-## `clean_craftground_saves`
-
-```python
-def clean_craftground_saves(env_path: str | None = None) -> None
-```
-
-Deletes all world save directories left over from previous craftground sessions.
-
-| Parameter | Default | Description |
-|---|---|---|
-| `env_path` | `None` | Path to the craftground `MinecraftEnv` directory. When `None`, auto-detected from the installed `craftground` package |
-
-craftground creates a new save directory for every session. Stale saves accumulate on disk and can cause conflicts on the next start. Call this once before creating the environment.
-
-If the saves directory does not exist, the function returns silently. If the craftground package cannot be found and `env_path` is `None`, a warning is printed and the function returns without error.
-
-### Example
-
-```python
-from utils import clean_craftground_saves
-
-clean_craftground_saves()          # auto-detect path
-clean_craftground_saves("/custom/path/to/MinecraftEnv")
-```
+Repairs craftground build artifacts corrupted by an interrupted (Ctrl-C) Gradle/cmake run:
+removes a truncated Kotlin incremental cache, and repopulates the GLM cmake dependency from
+the nix `GLM_INCLUDE_DIR` package when `_deps/glm-src` is missing or incomplete. Only
+touches entries showing signs of truncation, so it is safe to call on every startup.

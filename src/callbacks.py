@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 from stable_baselines3.common.callbacks import BaseCallback
 
 
 class VecNormalizeCheckpointCallback(BaseCallback):
-    """Saves VecNormalize running stats alongside every model checkpoint."""
-
     def __init__(self, save_freq: int, save_path: str, verbose: int = 0) -> None:
         super().__init__(verbose)
         self.save_freq = save_freq
@@ -17,18 +13,11 @@ class VecNormalizeCheckpointCallback(BaseCallback):
         if self.n_calls % self.save_freq == 0:
             self.training_env.save(self.save_path)
             if self.verbose:
-                print(f"VecNormalize stats saved → {self.save_path}")
+                print(f"VecNormalize stats saved -> {self.save_path}")
         return True
 
 
 class EpisodeStatsCallback(BaseCallback):
-    """Statystyki epizodów ze WSZYSTKICH środowisk wektorowych.
-
-    record_mean zamiast record: record nadpisuje wartość, więc do TensorBoard
-    trafiał punktowy sample z ostatniego kroku (i tylko z env 0) zamiast
-    średniej po krokach/epizodach między dumpami.
-    """
-
     def __init__(self, verbose: int = 0) -> None:
         super().__init__(verbose)
         self._ep_rewards: list[float] = []
@@ -73,8 +62,6 @@ class EpisodeStatsCallback(BaseCallback):
             self.logger.record_mean("episode/progress", progress)
             self.logger.record_mean("episode/placed",   float(placed))
             self.logger.record_mean("episode/steps",    float(ep_steps))
-            # Przy puli wielostrukturowej: postęp per budowla pokazuje, czy
-            # polityka generalizuje, czy uczy się tylko najłatwiejszych.
             structure = info.get("structure")
             if structure:
                 self.logger.record_mean(f"progress_by_structure/{structure}", progress)

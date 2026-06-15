@@ -10,10 +10,9 @@ from item_registry import normalize_block_name
 from reward import StructureTarget, prepare_target
 
 _MAX_INVENTORY_SLOTS = 36
-_FLAT_WORLD_BASE_Y   = -60
+_FLAT_WORLD_BASE_Y = -60
+_FILL_VOLUME_LIMIT = 32_768
 
-# Jeden współdzielony dataset na proces — MinecraftBuilds() tworzona per
-# wywołanie ładowała 16 MB parquetu od nowa dla każdej struktury w puli.
 _DB: MinecraftBuilds | None = None
 
 
@@ -24,9 +23,7 @@ def _get_db() -> MinecraftBuilds:
     return _DB
 
 
-def _build_inventory(
-    merged: dict[str, int], max_slots: int, verbose: bool
-) -> Inventory:
+def _build_inventory(merged: dict[str, int], max_slots: int, verbose: bool) -> Inventory:
     sorted_blocks = sorted(merged.items(), key=lambda x: x[1], reverse=True)
 
     if len(sorted_blocks) > max_slots:
@@ -38,12 +35,9 @@ def _build_inventory(
         print(f"\n  Inventory ({len(sorted_blocks)} unique types):")
         for i, (name, qty) in enumerate(sorted_blocks):
             label = f"hotbar {i}" if i <= 8 else f"inv {i}"
-            print(f"    [{label:>8}] {name:<42}  (×{qty} in build)")
+            print(f"    [{label:>8}] {name:<42}  (x{qty} in build)")
 
-    items = [
-        ItemStack(name, count=64, slot=i)
-        for i, (name, _) in enumerate(sorted_blocks)
-    ]
+    items = [ItemStack(name, count=64, slot=i) for i, (name, _) in enumerate(sorted_blocks)]
     return Inventory(items)
 
 
@@ -54,13 +48,12 @@ def load_structure(
     verbose: bool = True,
 ) -> tuple[Inventory, StructureTarget]:
     db = _get_db()
-
-    dims   = db.get_dimensions(structure)
+    dims = db.get_dimensions(structure)
     counts = db.get_block_counts(structure)
 
     if verbose:
         print(f"\n  Structure  : {structure}")
-        print(f"  Dimensions : {dims['x_size']} × {dims['y_size']} × {dims['z_size']} blocks")
+        print(f"  Dimensions : {dims['x_size']} x {dims['y_size']} x {dims['z_size']} blocks")
         print(f"  Total      : {dims['total_blocks']:,} blocks, {len(counts)} raw types")
 
     merged: dict[str, int] = {}
@@ -76,17 +69,14 @@ def load_structure(
         print(f"  Skipped {skipped} corrupted entries.")
 
     inv = _build_inventory(merged, max_slots, verbose)
+    tgt = prepare_target(db.get_flat_world_table(structure, base_y=base_y))
 
-    df  = db.get_flat_world_table(structure, base_y=base_y)
-    tgt = prepare_target(df)
     if verbose:
         print(
             f"\n  Target     : {tgt.total} blocks  "
             f"bbox x={tgt.x_min}..{tgt.x_max}  "
-            f"y={tgt.y_min}..{tgt.y_max}  "
-            f"z={tgt.z_min}..{tgt.z_max}"
+            f"y={tgt.y_min}..{tgt.y_max}  z={tgt.z_min}..{tgt.z_max}"
         )
-
     return inv, tgt
 
 
@@ -96,20 +86,15 @@ def load_structure_from_file(
     max_slots: int = _MAX_INVENTORY_SLOTS,
     verbose: bool = True,
 ) -> tuple[Inventory, StructureTarget]:
-    """Ładuje DOWOLNY schemat z pliku CSV o kolumnach x,y,z,mat (format jak
-    w datasecie; mat = nazwa bloku, np. „minecraft:stone" albo „Stone").
-    Współrzędne są normalizowane do origin świata jak get_flat_world_table."""
     import pandas as pd
 
     p = Path(path)
     df = pd.read_csv(p)
     missing = {"x", "y", "z", "mat"} - set(df.columns)
     if missing:
-        raise ValueError(
-            f"Schemat {p}: brak kolumn {sorted(missing)} (wymagane: x,y,z,mat)"
-        )
+        raise ValueError(f"Schematic {p}: missing columns {sorted(missing)} (need x,y,z,mat)")
     if len(df) == 0:
-        raise ValueError(f"Schemat {p} jest pusty")
+        raise ValueError(f"Schematic {p} is empty")
 
     df = df.copy()
     df["y"] = df["y"].astype(int) + (base_y - int(df["y"].min()))
@@ -127,19 +112,14 @@ def load_structure_from_file(
 
     if verbose:
         print(
-            f"\n  Schemat    : {p}  ({tgt.total} blocks)  "
+            f"\n  Schematic  : {p}  ({tgt.total} blocks)  "
             f"bbox x={tgt.x_min}..{tgt.x_max}  "
-            f"y={tgt.y_min}..{tgt.y_max}  "
-            f"z={tgt.z_min}..{tgt.z_max}"
+            f"y={tgt.y_min}..{tgt.y_max}  z={tgt.z_min}..{tgt.z_max}"
         )
     return inv, tgt
 
 
-def resolve_structure(
-    spec: str, verbose: bool = True
-) -> tuple[Inventory, StructureTarget, str]:
-    """Nazwa struktury z datasetu ALBO ścieżka do pliku .csv ze schematem.
-    Zwraca (inventory, target, nazwa_wyświetlana)."""
+def resolve_structure(spec: str, verbose: bool = True) -> tuple[Inventory, StructureTarget, str]:
     p = Path(spec)
     if spec.endswith(".csv") or p.is_file():
         inv, tgt = load_structure_from_file(spec, verbose=verbose)
@@ -149,8 +129,6 @@ def resolve_structure(
 
 
 def _unique_block_types(mats) -> int:
-    """Liczba RÓŻNYCH typów bloków po normalizacji = liczba slotów ekwipunku
-    (patrz _build_inventory). ≤9 ⇒ wszystko mieści się w hotbarze (sloty 0-8)."""
     return len({n for n in (normalize_block_name(str(m)) for m in mats) if n})
 
 
@@ -164,11 +142,6 @@ def select_structure_pool(
     max_block_types: int = 9,
     seed: int = 0,
 ) -> list[str]:
-    """Deterministyczny (seed) dobór puli treningowej z datasetu: budowle na
-    tyle małe, by dało się je ukończyć w epizodzie ~1000 kroków i przygotować
-    jedną komendą fill, a na tyle różne, by polityka generalizowała. Filtr
-    max_block_types=9 gwarantuje, że KAŻDA struktura w puli używa tylu typów
-    bloków, ile mieści hotbar (sloty 0-8) — bez przepełnienia ekwipunku."""
     df = _get_db()._data
     g = df.groupby("structure").agg(
         x_min=("x", "min"), x_max=("x", "max"),
@@ -183,34 +156,27 @@ def select_structure_pool(
         (g["total"] >= min_blocks) & (g["total"] <= max_blocks)
         & (xs <= max_footprint) & (zs <= max_footprint)
         & (ys <= max_layers)
-        & (xs * (ys + 1) * zs <= 32_768)
+        & (xs * (ys + 1) * zs <= _FILL_VOLUME_LIMIT)
     ]
     candidates = set(ok.index)
     if not candidates:
-        raise ValueError("Żadna struktura w datasecie nie spełnia filtrów rozmiaru")
+        raise ValueError("No structure in the dataset matches the size filters")
 
-    # Filtr liczby typów bloków liczony TYLKO dla kandydatów po rozmiarze
-    # (normalizacja całego datasetu byłaby droga). nunique na surowych mat
-    # zawęża wstępnie (normalizacja może tylko scalać typy, nigdy dodawać).
     sub = df[df["structure"].isin(candidates)]
     raw_types = sub.groupby("structure")["mat"].nunique()
-    # Dokładne sprawdzenie po normalizacji dla tych z raw nunique > limit.
-    names = []
     mats_by_struct = sub.groupby("structure")["mat"].unique()
+    names = []
     for s in candidates:
         if raw_types[s] <= max_block_types:
-            names.append(s)                       # już na pewno ≤ limit
+            names.append(s)
         elif _unique_block_types(mats_by_struct[s]) <= max_block_types:
-            names.append(s)                       # normalizacja scaliła do ≤ limit
+            names.append(s)
     names.sort()
     if not names:
-        raise ValueError(
-            f"Żadna struktura nie spełnia filtrów (w tym ≤{max_block_types} typów bloków)"
-        )
+        raise ValueError(f"No structure matches the filters (incl. <={max_block_types} block types)")
     if len(names) > n:
         rng = np.random.default_rng(seed)
-        pick = rng.choice(len(names), size=n, replace=False)
-        names = [names[i] for i in sorted(pick)]
+        names = [names[i] for i in sorted(rng.choice(len(names), size=n, replace=False))]
     return names
 
 
@@ -228,10 +194,6 @@ def clean_craftground_saves(env_path: str | None = None) -> None:
     import os
     import shutil
 
-    # ── socket files ──────────────────────────────────────────────────────────
-    # Stale /tmp/minecraftrl_*.sock files from killed runs cause craftground to
-    # skip all designated ports and make every env fall back to the SAME next
-    # "free" port, so only one server starts successfully and the rest time out.
     removed_socks = 0
     for sock in glob.glob("/tmp/minecraftrl_*.sock"):
         try:
@@ -242,11 +204,10 @@ def clean_craftground_saves(env_path: str | None = None) -> None:
     if removed_socks:
         print(f"  [clean_saves] Removed {removed_socks} stale socket file(s).")
 
-    # ── world saves ───────────────────────────────────────────────────────────
     if env_path is None:
         env_path = _craftground_env_path()
         if env_path is None:
-            print("  [clean_saves] Cannot find env_path — skipping save cleanup.")
+            print("  [clean_saves] Cannot find env_path, skipping save cleanup.")
             return
 
     saves_dir = os.path.join(env_path, "run", "saves")
@@ -259,20 +220,11 @@ def clean_craftground_saves(env_path: str | None = None) -> None:
         if os.path.isdir(world_path):
             shutil.rmtree(world_path, ignore_errors=True)
             removed += 1
-
     if removed:
-        print(
-            f"  [clean_saves] Removed {removed} save "
-            f"director{'y' if removed == 1 else 'ies'}."
-        )
+        print(f"  [clean_saves] Removed {removed} save directory(ies).")
 
 
 def clean_build_caches(env_path: str | None = None) -> None:
-    """Remove build artifacts corrupted by interrupted (SIGINT) Gradle/cmake runs.
-
-    Called at training startup to prevent failures on the next run after Ctrl-C.
-    Safe to call every time — only removes entries that show signs of truncation.
-    """
     import os
     import shutil
 
@@ -283,11 +235,6 @@ def clean_build_caches(env_path: str | None = None) -> None:
 
     cleaned: list[str] = []
 
-    # Kotlin incremental cache — corrupts when the JVM is killed mid-write.
-    # Symptom: zero-byte .tab / .kni files in the lookups directory.
-    # We only remove *this* sub-directory; the rest of the Gradle build cache
-    # (including compiled .class files and the cmake/native-lib artifacts) is
-    # left intact so that cmake does NOT trigger a full C++ rebuild.
     kotlin_lookups = os.path.join(
         env_path, "build", "kotlin", "compileKotlin",
         "cacheable", "caches-jvm", "lookups",
@@ -302,16 +249,6 @@ def clean_build_caches(env_path: str | None = None) -> None:
             shutil.rmtree(kotlin_lookups, ignore_errors=True)
             cleaned.append("Kotlin lookup cache (truncated)")
 
-    # GLM cmake dependency ────────────────────────────────────────────────────
-    # craftground fetches GLM via FetchContent (git clone from GitHub).
-    # The nixos-cmake-toolchain.cmake sets FETCHCONTENT_FULLY_DISCONNECTED so
-    # no clone is attempted, but _deps/glm-src must exist with a proper
-    # CMakeLists.txt + headers so cmake can call add_subdirectory() on it.
-    #
-    # We rebuild glm-src from the nix GLM package whenever:
-    #  • glm-src is missing entirely, OR
-    #  • glm-src exists but lacks glm/glm.hpp (partial/failed clone) or
-    #    lacks CMakeLists.txt (not yet populated by us).
     glm_src = os.path.join(env_path, "_deps", "glm-src")
     glm_sub = os.path.join(env_path, "_deps", "glm-subbuild")
     glm_nix = os.environ.get("GLM_INCLUDE_DIR", "")
@@ -321,20 +258,15 @@ def clean_build_caches(env_path: str | None = None) -> None:
         and os.path.isfile(os.path.join(glm_src, "CMakeLists.txt"))
     )
     if not glm_ok:
-        # Remove broken state (partial clone leaves orphan files that confuse cmake)
         shutil.rmtree(glm_src, ignore_errors=True)
         shutil.rmtree(glm_sub, ignore_errors=True)
-
         if glm_nix and os.path.isfile(os.path.join(glm_nix, "glm", "glm.hpp")):
             os.makedirs(glm_src, exist_ok=True)
-            # Copy headers: cmake will see glm-src/glm/glm.hpp
             shutil.copytree(
                 os.path.join(glm_nix, "glm"),
                 os.path.join(glm_src, "glm"),
                 dirs_exist_ok=True,
             )
-            # Minimal CMakeLists.txt that defines the glm::glm interface target
-            # craftground's native-lib links against.
             with open(os.path.join(glm_src, "CMakeLists.txt"), "w") as f:
                 f.write(
                     "cmake_minimum_required(VERSION 3.12)\n"
@@ -347,7 +279,7 @@ def clean_build_caches(env_path: str | None = None) -> None:
                 )
             cleaned.append("populated GLM from nix package")
         else:
-            cleaned.append("cleared broken GLM fetch (GLM_INCLUDE_DIR not set — re-enter nix-shell)")
+            cleaned.append("cleared broken GLM fetch (GLM_INCLUDE_DIR not set)")
 
     if cleaned:
         print(f"  [clean_build] {'; '.join(cleaned)}.")
