@@ -3,9 +3,6 @@
 One window: a structure picker (each row annotated with its block count) plus a
 RUN/STOP control on the left, and the agent's live Minecraft point-of-view
 rendered on the right while inference runs in a background thread.
-
-UI text is intentionally diacritic-free — pygame's bundled font does not carry
-Polish glyphs (ł, ś, ż, ...) and would render them as boxes.
 """
 from __future__ import annotations
 
@@ -94,7 +91,7 @@ class InferenceWorker(threading.Thread):
 
         self._lock = threading.Lock()
         self._frame: np.ndarray | None = None
-        self._phase = "Inicjalizacja..."
+        self._phase = "Initializing..."
         self._stats: dict = {}
         self._error: str | None = None
         self.finished = False
@@ -112,7 +109,7 @@ class InferenceWorker(threading.Thread):
     def _fail(self, msg: str) -> None:
         with self._lock:
             self._error = msg
-            self._phase = "Blad"
+            self._phase = "Error"
 
     def snapshot(self):
         with self._lock:
@@ -126,16 +123,16 @@ class InferenceWorker(threading.Thread):
             from gym_wrapper import MinecraftBuildEnv
             from utils import clean_craftground_saves, resolve_structure
 
-            self._set(phase="Wczytywanie struktury...")
+            self._set(phase="Loading structure...")
             inv, tgt, name = resolve_structure(self.structure, verbose=False)
-            self._set(phase="Szukanie modelu multi24...", total=tgt.total)
+            self._set(phase="Searching for multi24 model...", total=tgt.total)
             model_path = multi_model_path()
             if model_path is None:
-                self._fail("Brak modelu multi24 w models/ (wytrenuj: python train.py).")
+                self._fail("No multi24 model in models/ (train it: python train.py).")
                 return
 
             clean_craftground_saves()
-            self._set(phase="Uruchamianie Minecrafta... (moze potrwac)")
+            self._set(phase="Starting Minecraft... (this may take a while)")
             env = MinecraftBuildEnv(
                 structure_name=name,
                 target=tgt,
@@ -145,13 +142,13 @@ class InferenceWorker(threading.Thread):
                 viewer=False,  # we draw frames ourselves — no second window
             )
 
-            self._set(phase="Wczytywanie modelu PPO...")
+            self._set(phase="Loading PPO model...")
             try:
                 model = PPO.load(str(model_path), env=env)
             except ValueError as e:
                 if "spaces do not match" in str(e):
-                    self._fail("Model multi24 niezgodny ze srodowiskiem "
-                               "- wytrenuj ponownie: python train.py")
+                    self._fail("multi24 model incompatible with environment "
+                               "- retrain: python train.py")
                     return
                 raise
 
@@ -159,7 +156,7 @@ class InferenceWorker(threading.Thread):
                 if self.stop_event.is_set():
                     break
                 obs, _ = env.reset()
-                self._set(frame=env._last_pov, phase="Budowanie...", episode=ep,
+                self._set(frame=env._last_pov, phase="Building...", episode=ep,
                           step=0, placed=0, skipped=0, total=tgt.total,
                           progress=0.0, reward=0.0)
                 total_reward = 0.0
@@ -182,7 +179,7 @@ class InferenceWorker(threading.Thread):
                     if terminated or truncated:
                         break
 
-            self._set(phase="Zatrzymano." if self.stop_event.is_set() else "Gotowe.")
+            self._set(phase="Stopped." if self.stop_event.is_set() else "Done.")
         except Exception as e:  # noqa: BLE001 — surface any failure in the UI
             import traceback
             traceback.print_exc()
@@ -244,16 +241,16 @@ def _draw_button(screen, rect, label, enabled, hover, base, base_h, fonts) -> No
 
 
 def gui_main(args) -> None:
-    print("Wczytywanie listy struktur z datasetu...", flush=True)
+    print("Loading structure list from dataset...", flush=True)
     structures = discover_structures()
     if not structures:
-        print("[ERROR] Nie udalo sie wczytac struktur z datasetu.")
+        print("[ERROR] Failed to load structures from dataset.")
         sys.exit(1)
     buildable_n = sum(1 for s in structures if s["buildable"])
-    print(f"  {len(structures)} struktur ({buildable_n} budowalnych w limicie silnika).")
+    print(f"  {len(structures)} structures ({buildable_n} buildable within engine limit).")
 
     pygame.init()
-    pygame.display.set_caption("Minecraft Auto-Builder - panel sterowania")
+    pygame.display.set_caption("Minecraft Auto-Builder - control panel")
     screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
     try:
         pygame.key.start_text_input()
@@ -327,9 +324,9 @@ def gui_main(args) -> None:
 
         if do_run and not busy:
             if not (filtered and 0 <= selected < len(filtered)):
-                notice = "Brak pasujacych struktur."
+                notice = "No matching structures."
             elif not filtered[selected]["buildable"]:
-                notice = "Za duza struktura - silnik ma limit 32768 blokow."
+                notice = "Structure too large - engine limit is 32768 blocks."
             else:
                 notice = ""
                 worker = InferenceWorker(filtered[selected]["name"], args)
@@ -343,7 +340,7 @@ def gui_main(args) -> None:
             frame, phase, stats, error, _ = worker.snapshot()  # finished run
         else:
             frame, stats, error = None, {}, None
-            phase = "Wybierz strukture i kliknij URUCHOM."
+            phase = "Select a structure and click RUN."
 
         # ── draw : left panel ──
         screen.fill(BG)
@@ -356,7 +353,7 @@ def gui_main(args) -> None:
         pygame.draw.rect(screen, BORDER, SEARCH_RECT, 1, border_radius=6)
         screen.set_clip(SEARCH_RECT)
         _text(screen, fonts["body"],
-              (query + "_") if query else "Szukaj struktury...",
+              (query + "_") if query else "Search structures...",
               SEARCH_RECT.x + 8, SEARCH_RECT.y + 5, TEXT if query else MUTED)
         screen.set_clip(None)
 
@@ -376,21 +373,21 @@ def gui_main(args) -> None:
             _text(screen, fonts["body"], st["name"], rect.x + 12, rect.y + 6,
                   TEXT if st["buildable"] else MUTED)
             if st["buildable"]:
-                _text(screen, fonts["small"], f"{st['blocks']} blokow",
+                _text(screen, fonts["small"], f"{st['blocks']} blocks",
                       rect.x + 12, rect.y + 31, MUTED)
             else:
-                _text(screen, fonts["small"], f"{st['blocks']} blokow - za duza",
+                _text(screen, fonts["small"], f"{st['blocks']} blocks - too large",
                       rect.x + 12, rect.y + 31, STOPCOL_H)
             screen.set_clip(None)
 
         _text(screen, fonts["small"],
-              f"{len(filtered)}/{len(structures)} struktur"
-              + (f"   poz. {selected + 1}" if filtered else ""),
+              f"{len(filtered)}/{len(structures)} structures"
+              + (f"   pos. {selected + 1}" if filtered else ""),
               PAD, LIST_TOP + visible * ROW_H + 4, MUTED)
 
-        _draw_button(screen, RUN_RECT, "URUCHOM", not busy,
+        _draw_button(screen, RUN_RECT, "RUN", not busy,
                      RUN_RECT.collidepoint(mouse), ACCENT, ACCENT_H, fonts)
-        _draw_button(screen, STOP_RECT, "ZATRZYMAJ", busy,
+        _draw_button(screen, STOP_RECT, "STOP", busy,
                      STOP_RECT.collidepoint(mouse), STOPCOL, STOPCOL_H, fonts)
 
         # ── right: live Minecraft view ──
@@ -410,19 +407,19 @@ def gui_main(args) -> None:
         sel = filtered[selected] if (filtered and 0 <= selected < len(filtered)) else None
         if sel is not None:
             sel_name, sel_blocks = sel["name"], sel["blocks"]
-            cel_suffix = "" if sel["buildable"] else "  (za duza - nie zbuduje)"
+            cel_suffix = "" if sel["buildable"] else "  (too large - won't build)"
         else:
-            sel_name, sel_blocks, cel_suffix = "Brak wynikow", None, ""
+            sel_name, sel_blocks, cel_suffix = "No results", None, ""
         _text(screen, fonts["h2"], sel_name, sx, sy)
         _text(screen, fonts["small"],
-              f"cel: {sel_blocks if sel_blocks is not None else '?'} blokow{cel_suffix}",
+              f"target: {sel_blocks if sel_blocks is not None else '?'} blocks{cel_suffix}",
               sx + 8, sy + 30, STOPCOL_H if cel_suffix else MUTED)
         _text(screen, fonts["body"], f"Status: {phase}", sx, sy + 58, ACCENT_H)
         _text(screen, fonts["body"],
-              f"Epizod {stats.get('episode', 0)}    Krok {stats.get('step', 0)}", sx, sy + 88)
+              f"Episode {stats.get('episode', 0)}    Step {stats.get('step', 0)}", sx, sy + 88)
         _text(screen, fonts["body"],
-              f"Postawiono {stats.get('placed', 0)}/{stats.get('total', sel_blocks or 1)}"
-              f"    pominieto {stats.get('skipped', 0)}", sx, sy + 116)
+              f"Placed {stats.get('placed', 0)}/{stats.get('total', sel_blocks or 1)}"
+              f"    skipped {stats.get('skipped', 0)}", sx, sy + 116)
 
         prog = float(stats.get("progress", 0.0))
         bar = pygame.Rect(sx, sy + 150, VIDEO_W, 22)
@@ -434,7 +431,7 @@ def gui_main(args) -> None:
         pygame.draw.rect(screen, BORDER, bar, 1, border_radius=4)
         _text(screen, fonts["small"], f"{prog * 100:.0f}%", bar.right - 48, bar.y + 2)
 
-        _text(screen, fonts["body"], f"Nagroda: {stats.get('reward', 0.0):+.1f}", sx, sy + 184)
+        _text(screen, fonts["body"], f"Reward: {stats.get('reward', 0.0):+.1f}", sx, sy + 184)
         if error:
             _text(screen, fonts["small"], error[:80], sx, sy + 214, STOPCOL_H)
 
